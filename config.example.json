@@ -1,0 +1,14 @@
+{
+  "listenHost": "0.0.0.0",
+  "listenPort": 8088,
+  "fne": {
+    "url": "http://127.0.0.1:9990",
+    "password": "admin"
+  },
+  "webUser": "admin",
+  "webPassword": "admin",
+  "logDir": "/var/log/dvm",
+  "logPrefixes": ["DVM"],
+  "services": ["dvmfne.service", "dvm-web.service"],
+  "dvmBinDir": "/opt/dvm/bin"
+}
