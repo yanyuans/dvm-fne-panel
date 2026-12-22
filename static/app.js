@@ -2,6 +2,8 @@
 (() => {
   'use strict';
 
+  const KMF_ONLY = !!window.DVM_KMF_ONLY;
+
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 
@@ -64,17 +66,53 @@
   function hideLogin() {
     authed = true;
     $('#login-overlay').classList.add('hidden');
+    $('#setup-overlay').classList.add('hidden');
     $('#app').classList.remove('hidden');
+  }
+
+  function showSetup() {
+    authed = false;
+    closeLogStream();
+    $('#app').classList.add('hidden');
+    $('#login-overlay').classList.add('hidden');
+    $('#setup-overlay').classList.remove('hidden');
+    setTimeout(() => { const el = $('#setup-user'); if (el) el.focus(); }, 30);
   }
 
   async function initAuth() {
     try {
       const me = await api('/api/me');
+      if (me.setupRequired) { showSetup(); return; }
       if (me.authenticated) { hideLogin(); startApp(); } else { showLogin(); }
     } catch (e) {
       showLogin();
     }
   }
+
+  $('#setup-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const btn = $('#setup-btn');
+    const err = $('#setup-error');
+    err.textContent = '';
+    const username = $('#setup-user').value.trim();
+    const password = $('#setup-pass').value;
+    if (password !== $('#setup-pass2').value) {
+      err.textContent = '两次输入的密码不一致';
+      return;
+    }
+    btn.disabled = true;
+    try {
+      await api('/api/setup', { method: 'POST', body: { username, password } });
+      $('#setup-pass').value = '';
+      $('#setup-pass2').value = '';
+      hideLogin();
+      startApp();
+    } catch (e) {
+      err.textContent = e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   $('#login-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -115,8 +153,13 @@
     units: null,
     acl: null,
     editingAclRid: null,
-    features: null,
-    featuresBusy: false,
+    config: null,
+    cfgBusy: false,
+    cfgSection: '',
+    kmf: null,
+    kmfBusy: false,
+    kmfKeyEditing: null,
+    kmfRid: null,
     expandedPeers: {},
     expandedUnitGroups: {},
     log: {
@@ -132,7 +175,8 @@
     units: ['设备注册', '已向核心网注册的电台及其通话组关联（Affiliation）'],
     peers: ['基站注册', '基站主机（dvmhost）与核心网的 Peer 连接及白名单状态'],
     acl: ['RID ACL', '电台 ID 白名单与严格模式（rejectUnknownRID）开关'],
-    features: ['功能配置', '开启/关闭 FNE 协议模式与呼叫功能（写入 fne.yml 并重启 FNE）'],
+    features: ['核心网配置', '按 fne.yml 的配置分类编辑全部选项（保存后重启 FNE）'],
+    kmf: ['KMF / OTAR', '密钥管理设施配置、密钥容器状态与 OTAR 重密钥操作记录'],
     logs: ['实时日志', '实时跟踪核心网与基站的日志输出'],
   };
 
@@ -140,8 +184,12 @@
   //  路由
   // -------------------------------------------------------------------------
   function route() {
-    const hash = location.hash.replace(/^#\//, '') || 'overview';
-    const page = PAGE_META[hash] ? hash : 'overview';
+    const hash = location.hash.replace(/^#\//, '') || (KMF_ONLY ? 'kmf' : 'overview');
+    if (KMF_ONLY && hash !== 'kmf') {
+      location.replace('#/kmf');
+      return;
+    }
+    const page = PAGE_META[hash] ? hash : (KMF_ONLY ? 'kmf' : 'overview');
     const prev = state.page;
     state.page = page;
     if (prev === 'logs' && page !== 'logs') closeLogStream();
@@ -157,7 +205,8 @@
     else if (page === 'units') loadUnits();
     else if (page === 'peers') loadPeers();
     else if (page === 'acl') loadAcl();
-    else if (page === 'features') loadFeatures();
+    else if (page === 'features') loadConfig();
+    else if (page === 'kmf') loadKmf();
     else if (page === 'logs') enterLogsPage();
   }
   window.addEventListener('hashchange', route);
@@ -171,6 +220,8 @@
     else if (state.page === 'talkgroups' && !state.tgBusy && $('#tg-modal').classList.contains('hidden')) loadTalkgroups(true);
     else if (state.page === 'units' && $('#remark-modal').classList.contains('hidden')) loadUnits(true);
     else if (state.page === 'peers' && $('#peer-modal').classList.contains('hidden')) loadPeers(true);
+    else if (state.page === 'kmf' && !state.kmfBusy && !kmfDirty() &&
+      !($('#page-kmf').contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName))) loadKmf(true);
   }
 
   // -------------------------------------------------------------------------
@@ -821,6 +872,7 @@
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       if (!$('#confirm-modal').classList.contains('hidden')) closeConfirm(false);
+      else if (!$('#key-modal').classList.contains('hidden')) closeKeyModal();
       else if (!$('#remark-modal').classList.contains('hidden')) closeRemarkModal();
       else if (!$('#pwd-modal').classList.contains('hidden')) closePwdModal();
       else if (!$('#tg-modal').classList.contains('hidden')) closeTgModal();
@@ -1547,77 +1599,414 @@
   });
 
   // -------------------------------------------------------------------------
-  //  FNE 功能配置（协议模式 / 呼叫功能开关）
+  //  FNE 全量配置（fne.yml 所有选项，按配置分类）
   // -------------------------------------------------------------------------
-  const FEATURE_GROUPS = [
-    {
-      title: '协议模式',
-      items: [
-        { key: 'allowDMRTraffic', label: 'DMR 数字模式', desc: '允许 DMR 语音与数据流量通过核心网转发。', path: 'master.allowDMRTraffic' },
-        { key: 'allowP25Traffic', label: 'P25 模式（Phase 1）', desc: '允许 P25 Phase 1 流量通过核心网转发。', path: 'master.allowP25Traffic' },
-        { key: 'allowP25P2Traffic', label: 'P25 Phase 2 模式', desc: '允许 P25 Phase 2 流量；需要同时开启 P25 模式。', path: 'master.allowP25P2Traffic' },
-        { key: 'allowNXDNTraffic', label: 'NXDN 模式', desc: '允许 NXDN 流量通过核心网转发。', path: 'master.allowNXDNTraffic' },
-        { key: 'allowAnalogTraffic', label: '模拟（Analog）模式', desc: '允许模拟信道流量通过核心网转发。', path: 'master.allowAnalogTraffic' },
-      ],
-    },
-    {
-      title: '呼叫与路由功能',
-      items: [
-        { key: 'privateCallRouting.enable', label: '个呼（Unit-to-Unit）路由', desc: '启用单呼/个呼路由转发；关闭时个呼不会跨 Peer 路由。各基站的个呼权限仍需在“基站注册”白名单中勾选“允许 Unit-to-Unit 个呼”。', path: 'master.privateCallRouting.enable' },
-        { key: 'filterTerminators', label: '按目的 ID 过滤 P25 终结器', desc: '仅转发目的 ID 匹配的 P25 终结/终止消息，避免广播到无关 Peer。', path: 'master.filterTerminators' },
-        { key: 'restrictGrantToAffiliatedOnly', label: '仅向已关联通话组下发授权', desc: '只对已关联（Affiliation）该通话组的电台与 Peer 下发 Grant。', path: 'master.restrictGrantToAffiliatedOnly' },
-        { key: 'disallowRadioMonitor', label: '禁止 Radio Monitor 转发', desc: '阻止 P25 Radio Monitor 监听流量转发到其他 Peer。', path: 'master.disallowRadioMonitor' },
-        { key: 'disallowInCallCtrl', label: '禁止 In-Call Control 反馈', desc: '关闭通话过程中的 In-Call Control 控制信令。', path: 'master.disallowInCallCtrl' },
-        { key: 'enableRIDInCallCtrl', label: 'In-Call Control 携带 RID', desc: '在 In-Call Control 消息中附带发射电台 RID。', path: 'master.enableRIDInCallCtrl' },
-        { key: 'disallowCallTerm', label: '禁止 TDULC 呼叫结束消息转发', desc: '不向其他 Peer 广播 P25 TDULC 呼叫终止消息。', path: 'master.disallowCallTerm' },
-        { key: 'logDenials', label: '记录被拒绝的流量', desc: '在 DVM 日志中记录因 TG 规则或 ACL 被拒绝的流量，便于调试。', path: 'master.logDenials' },
-      ],
-    },
-    {
-      title: '邻站与常规站兼容',
-      items: [
-        { key: 'disallowAdjStsBcast', label: '禁止相邻站点广播', desc: '禁止向任何 Peer 广播相邻站点状态；开启后同时禁用到邻站的 ADJ_STS_BCAST。', path: 'master.disallowAdjStsBcast' },
-        { key: 'disallowExtAdjStsBcast', label: '禁止向邻站发送 ADJ_STS_BCAST', desc: '阻止 P25 相邻站点状态广播发送到其他 FNE Peer。', path: 'master.disallowExtAdjStsBcast' },
-        { key: 'allowConvSiteAffOverride', label: '允许常规站覆盖关联规则', desc: '允许常规站（Conventional Site）覆盖 Affiliation 关联要求。', path: 'master.allowConvSiteAffOverride' },
-      ],
-    },
-  ];
-
-  function featureChanges() {
-    const f = state.features;
-    if (!f) return {};
-    const out = {};
-    FEATURE_GROUPS.forEach(g => g.items.forEach(it => {
-      const cur = !!f.current[it.key];
-      const val = !!f.draft[it.key];
-      if (val !== cur) out[it.key] = val;
-    }));
+  function cfgItems() {
+    const d = state.config && state.config.data;
+    if (!d || !Array.isArray(d.sections)) return [];
+    const out = [];
+    d.sections.forEach(s => (s.groups || []).forEach(g => (g.items || []).forEach(it => out.push(it))));
     return out;
   }
 
-  function renderFeatures() {
-    const grid = $('#features-grid');
-    const f = state.features;
-    if (!f) {
-      grid.innerHTML = '<div class="empty">无法读取功能配置状态</div>';
-      $('#features-updated').textContent = '';
-      $('#features-dirty-hint').textContent = '读取失败';
-      $('#features-save-btn').disabled = true;
-      $('#features-reset-btn').disabled = true;
+  function cfgEqual(a, b) {
+    if (typeof a === 'number' || typeof b === 'number') return Number(a) === Number(b);
+    return String(a) === String(b);
+  }
+
+  function cfgItemDirty(it) {
+    if (!state.config) return false;
+    const draft = state.config.draft[it.path];
+    if (draft === undefined) return false;
+    if (it.sensitive) return draft !== '';
+    return !cfgEqual(draft, it.value);
+  }
+
+  function cfgItemValue(it) {
+    if (!state.config) return it.value;
+    const draft = state.config.draft[it.path];
+    return draft === undefined ? (it.sensitive ? '' : it.value) : draft;
+  }
+
+  function cfgInputHtml(it) {
+    const val = cfgItemValue(it);
+    const dis = state.cfgBusy ? 'disabled' : '';
+    if (it.type === 'bool') {
+      return `<label class="switch" title="切换"><input type="checkbox" class="cfg-input" data-path="${esc(it.path)}" ${val ? 'checked' : ''} ${dis}><span class="slider"></span></label>`;
+    }
+    if (it.options) {
+      return `<select class="input select cfg-input" data-path="${esc(it.path)}" ${dis}>`
+        + it.options.map(o => `<option value="${esc(o)}" ${String(o) === String(val) ? 'selected' : ''}>${esc(o)}</option>`).join('')
+        + '</select>';
+    }
+    const type = (it.type === 'int' || it.type === 'float') ? 'number' : (it.sensitive ? 'password' : 'text');
+    const attrs = [];
+    if (it.min !== undefined) attrs.push(`min="${esc(String(it.min))}"`);
+    if (it.max !== undefined) attrs.push(`max="${esc(String(it.max))}"`);
+    if (it.type === 'float') attrs.push('step="any"');
+    const ph = it.sensitive ? ' placeholder="已设置（留空保持不变）"' : '';
+    return `<input type="${type}" class="input cfg-input" data-path="${esc(it.path)}" value="${esc(val === null || val === undefined ? '' : String(val))}" ${attrs.join(' ')}${ph} ${dis}>`;
+  }
+
+  function renderConfig() {
+    const panels = $('#cfg-panels');
+    const d = state.config && state.config.data;
+    if (!d) {
+      panels.innerHTML = '<div class="card"><div class="empty">无法读取 FNE 配置状态（请确认 dvm-config.path 服务已部署）</div></div>';
+      $('#cfg-tabs').innerHTML = '';
+      $('#cfg-updated').textContent = '';
+      $('#cfg-dirty-hint').textContent = '读取失败';
+      $('#cfg-save-btn').disabled = true;
+      $('#cfg-reset-btn').disabled = true;
+      $('#cfg-refresh-btn').disabled = false;
       return;
     }
-    const busy = !!state.featuresBusy;
-    const changes = featureChanges();
-    const dirtyCount = Object.keys(changes).length;
-    grid.innerHTML = FEATURE_GROUPS.map(g => `<div class="feature-group">
+    const sections = d.sections || [];
+    if (!state.cfgSection || !sections.some(s => s.id === state.cfgSection)) {
+      state.cfgSection = sections[0] ? sections[0].id : '';
+    }
+    $('#cfg-tabs').innerHTML = sections.map(s =>
+      `<button class="subtab${s.id === state.cfgSection ? ' active' : ''}" data-cfg-section="${esc(s.id)}">${esc(s.label)}</button>`).join('');
+    const sec = sections.find(s => s.id === state.cfgSection);
+    if (!sec) {
+      panels.innerHTML = '<div class="empty">配置文件没有可编辑的选项</div>';
+      updateCfgDirty();
+      return;
+    }
+    panels.innerHTML = (sec.groups || []).map(g => `<div class="cfg-group">
+      <div class="cfg-group-head">${esc(g.label)}</div>
+      <div class="cfg-items">${(g.items || []).map(it => {
+        const dirty = cfgItemDirty(it);
+        return `<div class="cfg-item${dirty ? ' dirty' : ''}">
+          <div class="cfg-item-head">
+            <span class="cfg-item-key">${esc(it.path)}${dirty ? ' <span class="badge warn">未保存</span>' : ''}</span>
+            ${it.sensitive ? '<span class="cfg-sens">敏感项</span>' : ''}
+          </div>
+          ${it.desc ? `<div class="cfg-item-desc">${esc(it.desc)}</div>` : ''}
+          <div class="cfg-item-input">${cfgInputHtml(it)}</div>
+        </div>`;
+      }).join('')}</div>
+    </div>`).join('');
+    $('#cfg-updated').textContent = d.updated ? `配置更新于 ${d.updated}` : '';
+    updateCfgDirty();
+  }
+
+  function cfgChangedValues() {
+    const changes = {};
+    cfgItems().forEach(it => {
+      const draft = state.config && state.config.draft ? state.config.draft[it.path] : undefined;
+      if (draft === undefined) return;
+      if (it.sensitive) {
+        if (draft !== '') changes[it.path] = draft;
+      } else if (!cfgEqual(draft, it.value)) {
+        changes[it.path] = draft;
+      }
+    });
+    return changes;
+  }
+
+  function updateCfgDirty() {
+    if (!state.config) return;
+    const n = Object.keys(cfgChangedValues()).length;
+    const busy = !!state.cfgBusy;
+    $('#cfg-dirty-hint').textContent = busy ? '正在写入 fne.yml 并重启 FNE…'
+      : n ? `有 ${n} 项更改尚未应用` : '所有更改已生效';
+    $('#cfg-save-btn').disabled = busy || !n;
+    $('#cfg-reset-btn').disabled = busy || !n;
+    $('#cfg-refresh-btn').disabled = busy;
+  }
+
+  function cfgValidate() {
+    for (const it of cfgItems()) {
+      const draft = state.config.draft[it.path];
+      if (draft === undefined || it.sensitive) continue;
+      if (it.type === 'int') {
+        if (!Number.isInteger(draft)) return `${it.path} 需要整数`;
+        if (it.min !== undefined && (draft < it.min || draft > it.max)) return `${it.path} 取值范围为 ${it.min} - ${it.max}`;
+      } else if (it.type === 'float') {
+        if (typeof draft !== 'number' || !Number.isFinite(draft)) return `${it.path} 需要数字`;
+      } else if (it.options && !it.options.includes(draft)) {
+        return `${it.path} 只能是 ${it.options.join(' / ')}`;
+      }
+    }
+    return '';
+  }
+
+  function cfgInputValue(it, el) {
+    if (it.type === 'bool') return el.checked;
+    if (it.type === 'int') {
+      const n = Number(el.value);
+      return el.value === '' || !Number.isFinite(n) ? el.value : Math.trunc(n);
+    }
+    if (it.type === 'float') {
+      const n = Number(el.value);
+      return el.value === '' || !Number.isFinite(n) ? el.value : n;
+    }
+    return el.value;
+  }
+
+  function adoptConfig(d) {
+    const draft = {};
+    (d.sections || []).forEach(s => (s.groups || []).forEach(g => (g.items || []).forEach(it => {
+      draft[it.path] = it.sensitive ? '' : it.value;
+    })));
+    state.config = { data: d, draft, updated: d.updated || '' };
+  }
+
+  async function loadConfig(quiet) {
+    try {
+      const d = await api('/api/config');
+      adoptConfig(d);
+      if (state.page === 'features') renderConfig();
+    } catch (e) {
+      state.config = null;
+      if (state.page === 'features') renderConfig();
+      if (!quiet) toast(e.message, 'error');
+    }
+  }
+
+  $('#cfg-tabs').addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-cfg-section]');
+    if (!b) return;
+    state.cfgSection = b.dataset.cfgSection;
+    renderConfig();
+  });
+
+  $('#cfg-panels').addEventListener('input', (ev) => {
+    const el = ev.target.closest('.cfg-input');
+    if (!el || !state.config) return;
+    const it = cfgItems().find(x => x.path === el.dataset.path);
+    if (!it) return;
+    state.config.draft[it.path] = cfgInputValue(it, el);
+    const wrap = el.closest('.cfg-item');
+    if (wrap) wrap.classList.toggle('dirty', cfgItemDirty(it));
+    updateCfgDirty();
+  });
+
+  $('#cfg-panels').addEventListener('change', (ev) => {
+    const el = ev.target.closest('.cfg-input');
+    if (!el) return;
+    if (el.type === 'checkbox' || el.tagName === 'SELECT') renderConfig();
+  });
+
+  $('#cfg-refresh-btn').addEventListener('click', () => loadConfig(false));
+
+  $('#cfg-reset-btn').addEventListener('click', () => {
+    if (!state.config) return;
+    const draft = {};
+    cfgItems().forEach(it => { draft[it.path] = it.sensitive ? '' : it.value; });
+    state.config.draft = draft;
+    renderConfig();
+  });
+
+  $('#cfg-save-btn').addEventListener('click', async () => {
+    if (!state.config || state.cfgBusy) return;
+    const err = cfgValidate();
+    if (err) { toast(err, 'error'); return; }
+    const changes = cfgChangedValues();
+    const n = Object.keys(changes).length;
+    if (!n) return;
+    const risky = ['master.address', 'master.port', 'system.restEnable', 'system.restAddress', 'system.restPort', 'system.restPassword']
+      .filter(k => Object.prototype.hasOwnProperty.call(changes, k));
+    const extra = risky.length ? ` 注意：本次包含 ${risky.join('、')}，可能导致基站或管理台断连。` : '';
+    const ok = await confirmDialog('保存 FNE 配置',
+      `将写入 ${n} 项配置到 /etc/dvm/fne.yml 并重启 dvmfne。${extra}`, '保存并重启');
+    if (!ok) return;
+    state.cfgBusy = true;
+    renderConfig();
+    try {
+      const d = await api('/api/config/save', { method: 'POST', body: { changes } });
+      adoptConfig(d);
+      state.cfgBusy = false;
+      renderConfig();
+      const count = (d.changed && d.changed.length) || n;
+      toast(`已保存 ${count} 项配置${d.restarted ? '并重启 FNE' : ''}`, 'success');
+      setTimeout(() => { if (state.page === 'overview') loadOverview(true); }, 800);
+    } catch (e) {
+      state.cfgBusy = false;
+      renderConfig();
+      toast('保存配置失败：' + e.message, 'error');
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  //  KMF / OTAR 密钥管理
+  // -------------------------------------------------------------------------
+  const KMF_TABS = ['keys', 'deliver', 'keyset', 'config', 'records'];
+  let kmfTab = 'keys';
+
+  function applyKmfTab() {
+    $$('#kmf-tabs .subtab').forEach(b => b.classList.toggle('active', b.dataset.kmfTab === kmfTab));
+    $$('#page-kmf .subpage[data-kmf-tab]').forEach(p => p.classList.toggle('hidden', p.dataset.kmfTab !== kmfTab));
+  }
+
+  $('#kmf-tabs').addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-kmf-tab]');
+    if (!b) return;
+    kmfTab = b.dataset.kmfTab;
+    applyKmfTab();
+  });
+  applyKmfTab();
+
+  const KMF_GROUPS = [
+    {
+      title: 'KMF / OTAR 开关',
+      items: [
+        { key: 'kmf.enable', label: '启用 KMF / OTAR 服务', desc: '启用 FNE 内置 KMF 服务，处理电台发起的 OTAR 密钥请求。', path: 'master.kmf.enable' },
+        { key: 'kmf.warmStart', label: 'Warm Start 重密钥', desc: '先通过 UKEK 下发临时 TEK 启动 warm-start 流程，电台确认后再下发正式 TEK；关闭则直接发送 REKEY_CMD。', path: 'master.kmf.warmStart' },
+        { key: 'kmf.changeoverAfterRekey', label: '重密钥后切换 Keyset', desc: '重密钥完成后自动发送 Changeover 指令，让电台切换到新的 Keyset。', path: 'master.kmf.changeoverAfterRekey' },
+        { key: 'kmf.encKeyRequest', label: '加密密钥请求选项（encKeyRequest）', desc: '启用 KMM 加密密钥请求选项；需要电台与 OTAR 流程支持。', path: 'master.kmf.encKeyRequest' },
+        { key: 'kmf.debug', label: 'KMM 调试日志', desc: '在 DVM 日志中输出更详细的 KMM / OTAR 交互信息，便于联调。', path: 'master.kmf.debug' },
+        { key: 'kmf.allowRID0', label: '允许 RID 0', desc: '允许 RID 0 发起 OTAR（仅测试用途，生产环境建议关闭）。', path: 'master.kmf.allowRID0' },
+        { key: 'kmf.forgeSrcLLId', label: '伪造源 LLID（仅测试）', desc: '在 OTAR 下行消息中使用特定源 LLID（仅测试用途，生产环境建议关闭）。', path: 'master.kmf.forgeSrcLLId' },
+      ],
+      ints: ['kmf.rsi'],
+    },
+    {
+      title: '加密密钥容器',
+      items: [
+        { key: 'crypto_container.enable', label: '启用加密密钥容器', desc: '从 key_container.ekc 加载 TEK / UKEK / LLA 密钥表；关闭后 OTAR 无法找到密钥。', path: 'master.crypto_container.enable' },
+      ],
+      ints: ['crypto_container.time'],
+      note: '容器文件路径、解密密码与 KMF 预共享密钥不在页面中显示或修改，保持 fne.yml 中现有配置。',
+    },
+  ];
+  const KMF_INTS = {
+    'kmf.rsi': { label: 'KMF RSI', min: 1, max: 16777215, desc: 'FNE 作为 KMF 使用的 RSI（1 - 16777215），需与电台 OTAR Profile 中的 KMF RSI 一致。' },
+    'crypto_container.time': { label: '密钥容器热加载周期（秒）', min: 1, max: 86400, desc: 'FNE 定期重新读取 key_container.ekc 的间隔（1 - 86400 秒）。' },
+  };
+  const KMF_TOGGLE_KEYS = KMF_GROUPS.reduce((arr, g) => arr.concat(g.items.map(it => it.key)), []);
+  const KMF_OP_LABELS = {
+    'kmm-rekey': '重密钥 (Rekey)',
+    'kmm-changeover': '切换 Keyset (Changeover)',
+    'kmm-changersi': '更改 RSI (Change-RSI)',
+  };
+  const KMF_STATE_LABELS = {
+    pending: '等待中', queued: '排队中', 'in-progress': '进行中', running: '进行中',
+    completed: '已完成', complete: '已完成', success: '已完成',
+    failed: '失败', error: '失败', timeout: '超时', expired: '已超时', cancelled: '已取消',
+  };
+
+  function kmfConfigCurrent(st) {
+    const cfg = (st && st.config) || {};
+    const k = cfg.kmf || {};
+    const c = cfg.crypto || {};
+    return {
+      'kmf.enable': !!k.enable,
+      'kmf.warmStart': !!k.warmStart,
+      'kmf.changeoverAfterRekey': !!k.changeoverAfterRekey,
+      'kmf.encKeyRequest': !!k.encKeyRequest,
+      'kmf.debug': !!k.debug,
+      'kmf.allowRID0': !!k.allowRID0,
+      'kmf.forgeSrcLLId': !!k.forgeSrcLLId,
+      'kmf.rsi': Number(k.rsi || 0),
+      'crypto_container.enable': !!c.enable,
+      'crypto_container.time': Number(c.time || 0),
+    };
+  }
+
+  function kmfDraftChanges() {
+    const changes = {};
+    let invalid = '';
+    if (!state.kmf) return { changes, invalid };
+    const cur = state.kmf.current;
+    const draft = state.kmf.draft;
+    KMF_TOGGLE_KEYS.forEach(key => {
+      const val = !!draft[key];
+      if (val !== !!cur[key]) changes[key] = val;
+    });
+    Object.keys(KMF_INTS).forEach(key => {
+      const it = KMF_INTS[key];
+      const raw = String(draft[key] == null ? '' : draft[key]).trim();
+      if (!/^-?\d+$/.test(raw)) {
+        if (!invalid) invalid = `${it.label} 必须是整数`;
+        return;
+      }
+      const n = Number(raw);
+      if (!Number.isSafeInteger(n) || n < it.min || n > it.max) {
+        if (!invalid) invalid = `${it.label} 取值范围为 ${it.min} - ${it.max}`;
+        return;
+      }
+      if (n !== Number(cur[key])) changes[key] = n;
+    });
+    return { changes, invalid };
+  }
+
+  function kmfDirty() {
+    if (!state.kmf) return false;
+    const r = kmfDraftChanges();
+    return !!(r.invalid || Object.keys(r.changes).length);
+  }
+
+  function updateKmfButtons() {
+    if (!$('#kmf-save-btn')) return;
+    const busy = !!state.kmfBusy;
+    const res = state.kmf ? kmfDraftChanges() : { changes: {}, invalid: '' };
+    const n = Object.keys(res.changes).length;
+    $('#kmf-dirty-hint').textContent = busy ? '正在应用配置并等待 FNE 就绪…'
+      : !state.kmf ? '读取中…'
+        : res.invalid ? res.invalid
+          : n ? `有 ${n} 项更改尚未应用` : '所有更改已生效';
+    $('#kmf-save-btn').disabled = busy || !state.kmf || !!res.invalid || !n;
+    $('#kmf-reset-btn').disabled = busy || !state.kmf || (!n && !res.invalid);
+    $('#kmf-refresh-btn').disabled = busy;
+    $('#kmf-reload-btn').disabled = busy || !state.kmf;
+  }
+
+  function fmtKmfHex(v, width) {
+    const n = Number(v || 0);
+    return '$' + n.toString(16).toUpperCase().padStart(width || 2, '0');
+  }
+
+  function kmfAlgLabel(alg) {
+    const n = Number(alg || 0);
+    return `${n} (${fmtKmfHex(n, 2)})${n === 132 ? ' · AES-256' : ''}`;
+  }
+
+  function kmfKidLabel(kid) {
+    const n = Number(kid || 0);
+    return `${n} (${fmtKmfHex(n, 4)})`;
+  }
+
+  function fmtKmfBytes(n) {
+    const v = Number(n || 0);
+    if (v < 1024) return `${v} B`;
+    if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+    return `${(v / 1024 / 1024).toFixed(2)} MB`;
+  }
+
+  function fmtKmfTime(v) {
+    const n = Number(v || 0);
+    if (!n) return '—';
+    let ms;
+    if (n > 1e17) ms = n / 1e6;
+    else if (n > 1e14) ms = n / 1e3;
+    else if (n > 1e11) ms = n;
+    else ms = n * 1000;
+    const d = new Date(ms);
+    if (isNaN(d.getTime()) || d.getFullYear() < 2000 || d.getFullYear() > 2100) return String(v);
+    const pad = x => String(x).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function renderKmfConfig() {
+    const grid = $('#kmf-config-grid');
+    if (!grid) return;
+    if (!state.kmf) {
+      grid.innerHTML = '<div class="empty">无法读取 KMF 状态（请确认 dvm-kmf.path 服务已部署并初始化）</div>';
+      return;
+    }
+    const busy = !!state.kmfBusy;
+    const cur = state.kmf.current;
+    const draft = state.kmf.draft;
+    grid.innerHTML = KMF_GROUPS.map(g => `<div class="feature-group">
       <div class="feature-group-head">${esc(g.title)}</div>
       ${g.items.map(it => {
-        const cur = !!f.current[it.key];
-        const val = Object.prototype.hasOwnProperty.call(f.draft, it.key) ? !!f.draft[it.key] : cur;
-        const dirty = val !== cur;
+        const val = !!draft[it.key];
+        const dirty = val !== !!cur[it.key];
         return `<div class="feature-item${dirty ? ' dirty' : ''}">
           <label class="switch" title="${val ? '点击关闭' : '点击开启'}">
-            <input type="checkbox" class="feat-toggle" data-key="${esc(it.key)}" ${val ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+            <input type="checkbox" class="kmf-toggle" data-key="${esc(it.key)}" ${val ? 'checked' : ''} ${busy ? 'disabled' : ''}>
             <span class="slider"></span>
           </label>
           <div class="feature-text">
@@ -1627,65 +2016,644 @@
           </div>
         </div>`;
       }).join('')}
+      ${g.ints && g.ints.length ? `<div class="kmf-int-grid">${g.ints.map(key => {
+        const it = KMF_INTS[key];
+        const val = draft[key] == null ? '' : String(draft[key]);
+        const trimmed = val.trim();
+        const num = Number(trimmed);
+        const bad = !/^-?\d+$/.test(trimmed) || !Number.isSafeInteger(num) || num < it.min || num > it.max;
+        const dirty = trimmed !== String(cur[key]);
+        return `<label class="field">
+          <span>${esc(it.label)}${dirty ? ' · 未保存' : ''}</span>
+          <input type="number" class="kmf-int${bad ? ' invalid' : ''}" data-key="${esc(key)}" min="${it.min}" max="${it.max}" value="${esc(val)}" ${busy ? 'disabled' : ''}>
+          <span class="hint">${esc(it.desc)}</span>
+        </label>`;
+      }).join('')}</div>` : ''}
+      ${g.note ? `<div class="kmf-int-note">${esc(g.note)}</div>` : ''}
     </div>`).join('');
-    $('#features-updated').textContent = f.updated ? `配置更新于 ${f.updated}` : '';
-    $('#features-dirty-hint').textContent = busy ? '正在写入 fne.yml 并重启 FNE…'
-      : (dirtyCount ? `有 ${dirtyCount} 项更改尚未应用` : '所有更改已生效');
-    $('#features-save-btn').disabled = busy || !dirtyCount;
-    $('#features-reset-btn').disabled = busy || !dirtyCount;
   }
 
-  async function loadFeatures(quiet) {
+  function renderKmfKpis(d) {
+    const st = (d && d.state) || {};
+    const cfg = st.config || {};
+    const kmf = cfg.kmf || {};
+    const c = st.container || {};
+    const live = (d && d.live) || {};
+    const teks = c.teks || [];
+    const ukeks = c.ukeks || [];
+    const llas = c.llas || [];
+    const kmfOn = !!kmf.enable;
+    const contOk = !!c.decryptOk;
+    const contCls = contOk ? 'good' : (c.exists ? 'bad' : 'mute');
+    const contText = contOk ? '已解密加载' : (c.exists ? '解密失败' : '文件不存在');
+    $('#kmf-kpis').innerHTML = [
+      kpi('KMF / OTAR 服务',
+        `<span class="badge ${kmfOn ? 'good' : 'mute'}"><span class="dot ${kmfOn ? 'good' : ''}"></span>${kmfOn ? '已启用' : '已关闭'}</span>`,
+        `KMF RSI <span class="mono">${esc(String(kmf.rsi || '—'))}</span> · 端口 ${esc(String(kmf.otarPort || '—'))}`,
+        kmfOn ? 'accent-line' : 'bad-line'),
+      kpi('密钥容器',
+        `<span class="badge ${contCls}">${contText}</span>`,
+        esc(c.configuredFile || '未配置 key_container.file'),
+        contOk ? 'good-line' : 'bad-line'),
+      kpi('密钥数量',
+        `${teks.length} <span class="unit">TEK</span> · ${ukeks.length} <span class="unit">UKEK</span>`,
+        `LLA ${llas.length} 条`, ''),
+      kpi('FNE 在线密钥条目',
+        live.cryptoKeyTotalEntries != null ? esc(String(live.cryptoKeyTotalEntries)) : '—',
+        `上次加载：${esc(live.cryptoKeyLastLoadTime || '—')}`, ''),
+    ].join('');
+  }
+
+  function renderKmfContainer(d) {
+    const el = $('#kmf-container-info');
+    const st = (d && d.state) || {};
+    const cfg = (st.config && st.config.crypto) || {};
+    const c = st.container || {};
+    const live = (d && d.live) || {};
+    const rows = [
+      ['容器配置文件', c.configuredFile || cfg.file || '未配置', true],
+      ['实际路径', c.resolvedFile || '—', true],
+      ['文件状态', c.exists ? `${fmtKmfBytes(c.size)} · 修改于 ${c.modified || '—'}` : '文件不存在', false],
+      ['解密状态', c.decryptOk ? `成功${c.outerVersion || c.innerVersion ? `（Outer v${c.outerVersion || '?'} / Inner v${c.innerVersion || '?'}）` : ''}` : (c.error || '失败'), false],
+      ['热加载周期', `${cfg.time || 0} 秒${cfg.enable ? '' : '（密钥容器已关闭）'}`, false],
+      ['远程访问', cfg.remoteAccess ? '已开启' : '关闭', false],
+      ['FNE 在线密钥条目', live.cryptoKeyTotalEntries != null ? String(live.cryptoKeyTotalEntries) : '—', false],
+      ['FNE 密钥表加载时间', live.cryptoKeyLastLoadTime || '—', false],
+    ];
+    el.innerHTML = rows.map(([k, v, mono]) => `<div class="kmf-info-item">
+      <div class="k">${esc(k)}</div>
+      <div class="v${mono ? ' mono' : ''}">${esc(String(v))}</div>
+    </div>`).join('');
+  }
+
+  function kmfKeyType(type) {
+    const t = String(type || '').toLowerCase();
+    if (t === 'ukek') return { label: 'UKEK', cls: 'good', row: 'ukek' };
+    if (t === 'lla') return { label: 'LLA', cls: 'mute', row: 'lla' };
+    return { label: 'TEK', cls: 'accent', row: 'tek' };
+  }
+
+  function renderKmfKeys(d) {
+    const tbody = $('#kmf-keys-tbody');
+    const st = (d && d.state) || {};
+    const c = st.container || {};
+    const rows = [];
+    (c.teks || []).forEach(k => rows.push(Object.assign({ type: 'tek' }, k)));
+    (c.ukeks || []).forEach(k => rows.push(Object.assign({ type: 'ukek' }, k)));
+    (c.llas || []).forEach(k => rows.push(Object.assign({ type: 'lla' }, k)));
+    $('#kmf-keys-updated').textContent = c.modified ? `容器文件更新于 ${c.modified}` : '';
+    if (!rows.length) {
+      const msg = !c.exists ? '密钥容器文件不存在' : (!c.decryptOk ? (c.error || '密钥容器解密失败') : '密钥容器中没有密钥条目');
+      tbody.innerHTML = `<tr><td colspan="9" class="empty">${esc(msg)}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows.map(k => {
+      const meta = kmfKeyType(k.type);
+      const rsi = k.rsiId != null ? String(k.rsiId) : '';
+      return `<tr>
+        <td><span class="badge ${meta.cls}">${esc(meta.label)}</span></td>
+        <td>${esc(k.name || '—')}</td>
+        <td class="mono">${esc(rsi || '—')}</td>
+        <td class="mono">${esc(String(k.keysetId != null ? k.keysetId : '—'))}</td>
+        <td class="mono">${esc(String(k.sln != null ? k.sln : '—'))}</td>
+        <td class="mono">${esc(kmfAlgLabel(k.algId))}</td>
+        <td class="mono">${esc(kmfKidLabel(k.kId))}</td>
+        <td class="mono kmf-secret">••••••••</td>
+        <td class="kmf-key-actions">
+          <button class="btn btn-sm" data-kmf-action="edit" data-type="${esc(meta.row)}" data-kid="${esc(String(k.kId || 0))}" data-rsi="${esc(rsi)}">编辑</button>
+          <button class="btn btn-sm" data-kmf-action="export" data-type="${esc(meta.row)}" data-kid="${esc(String(k.kId || 0))}" data-rsi="${esc(rsi)}">下载</button>
+          <button class="btn btn-sm" data-kmf-action="delete" data-type="${esc(meta.row)}" data-kid="${esc(String(k.kId || 0))}" data-rsi="${esc(rsi)}">删除</button>
+        </td>
+      </tr>`;
+    }).join('');
+  }
+
+  function renderKmfKeysets(d) {
+    const tbody = $('#kmf-keysets-tbody');
+    if (!tbody) return;
+    const st = (d && d.state) || {};
+    const entries = (st.keysets || []).slice().sort((a, b) => Number(a.rsi || 0) - Number(b.rsi || 0));
+    $('#kmf-keysets-updated').textContent = entries.length ? `${entries.length} 个 RSI` : '';
+    if (!entries.length) {
+      tbody.innerHTML = '<tr><td colspan="3" class="empty">尚未记录当前 Keyset</td></tr>';
+      return;
+    }
+    tbody.innerHTML = entries.map(e => {
+      const cur = Number(e.keyset || 0);
+      const next = cur === 1 ? 2 : 1;
+      return `<tr><td class="mono">${esc(String(e.rsi))}</td>
+        <td><span class="badge accent">${esc(String(cur))}</span></td>
+        <td><span class="badge keep">${esc(String(next))}</span></td></tr>`;
+    }).join('');
+  }
+
+  function renderKmfRids(d) {
+    const sel = $('#kmf-rid-select');
+    if (!sel) return;
+    const rids = (d && d.rids) || [];
+    const prev = state.kmfRid != null ? String(state.kmfRid) : sel.value;
+    const byId = {};
+    rids.forEach(r => { byId[String(r.rid)] = r; });
+    if (!rids.length) {
+      sel.innerHTML = '<option value="">（ACL 中没有可管理 RID）</option>';
+      state.kmfRid = null;
+      $('#kmf-rid-info').innerHTML = '';
+      $('#kmf-rid-kids').innerHTML = '';
+      $('#kmf-rid-updated').textContent = '';
+      return;
+    }
+    if (!byId[prev]) state.kmfRid = String(rids[0].rid);
+    else state.kmfRid = prev;
+    sel.innerHTML = rids.map(r => `<option value="${esc(String(r.rid))}" ${String(r.rid) === String(state.kmfRid) ? 'selected' : ''}>${esc(String(r.rid))}${r.alias ? ' · ' + esc(r.alias) : ''}</option>`).join('');
+    const cur = byId[state.kmfRid];
+    if (!cur) return;
+    $('#kmf-rid-updated').textContent = `共 ${rids.length} 个 RID`;
+    const kv = [
+      ['RID', String(cur.rid), true],
+      ['别名', cur.alias || '—', false],
+      ['状态', cur.enabled ? '已启用' : '已禁用', false],
+      ['可请求密钥', cur.canRequestKeys ? '是' : '否', false],
+      ['可信换密钥（canRekey）', cur.canRekey ? '是' : '否', false],
+      ['当前允许 KID', (cur.allowedKIds || []).length ? cur.allowedKIds.join(', ') : '全部', true],
+    ];
+    $('#kmf-rid-info').innerHTML = kv.map(([k, v, mono]) => `<div class="kmf-info-item">
+      <div class="k">${esc(k)}</div>
+      <div class="v${mono ? ' mono' : ''}">${esc(String(v))}</div>
+    </div>`).join('');
+    const st = (d && d.state) || {};
+    const teks = (st.container && st.container.teks) || [];
+    const allowed = new Set((cur.allowedKIds || []).map(Number));
+    const all = allowed.size === 0;
+    $('#kmf-rid-kids').innerHTML = teks.length ? teks.map(t => `<label class="check">
+      <input type="checkbox" class="kmf-kid-check" value="${esc(String(t.kId))}" ${all || allowed.has(Number(t.kId)) ? 'checked' : ''}>
+      <span>${esc(kmfKidLabel(t.kId))} · ${esc(t.name || '未命名')} · Keyset ${esc(String(t.keysetId))}</span>
+    </label>`).join('') : '<div class="hint">密钥容器中没有 TEK，先在“密钥槽管理”中添加。</div>';
+  }
+
+  function renderKmfOps(d) {
+    const tbody = $('#kmf-ops-tbody');
+    const ops = (d && d.operations) || [];
+    $('#kmf-ops-updated').textContent = ops.length ? `${ops.length} 条记录` : '';
+    if (!ops.length) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty">暂无 OTAR / KMM 操作记录</td></tr>';
+      return;
+    }
+    tbody.innerHTML = ops.map(op => {
+      const opName = String(op.operation || '');
+      const opLabel = KMF_OP_LABELS[opName] || opName || '—';
+      const stRaw = String(op.state || '').toLowerCase();
+      const stLabel = KMF_STATE_LABELS[stRaw] || op.state || '—';
+      let stCls = 'mute';
+      if (/^(completed|complete|success)$/.test(stRaw)) stCls = 'good';
+      else if (/^(failed|error|timeout|expired|cancelled)$/.test(stRaw)) stCls = 'bad';
+      else if (/pending|progress|running|queued/.test(stRaw)) stCls = 'warn';
+      const val = v => (v == null ? '—' : String(v));
+      return `<tr>
+        <td class="mono">${esc(val(op.operationId))}</td>
+        <td>${esc(opLabel)}${opLabel !== opName && opName ? ` <span class="sub">${esc(opName)}</span>` : ''}</td>
+        <td class="mono">${esc(val(op.targetId))}</td>
+        <td><span class="badge ${stCls}">${esc(stLabel)}</span></td>
+        <td class="mono">${esc(val(op.peerId))}</td>
+        <td class="mono">${esc(val(op.requestValue))}</td>
+        <td class="mono">${esc(val(op.resultValue))}</td>
+        <td class="mono">${esc(fmtKmfTime(op.createdAt))}</td>
+        <td class="mono">${esc(fmtKmfTime(op.completedAt))}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  function renderKmfLogs(d) {
+    const box = $('#kmf-log');
+    const lines = (d && d.logs) || [];
+    if (!lines.length) {
+      box.innerHTML = '<div class="hint">暂无 KMF / OTAR 日志</div>';
+      return;
+    }
+    box.innerHTML = lines.map(l => `<div class="ln">${esc(l)}</div>`).join('');
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function renderKmf() {
+    const d = state.kmf ? state.kmf.payload : null;
+    renderKmfKpis(d);
+    renderKmfConfig();
+    renderKmfContainer(d);
+    renderKmfKeys(d);
+    renderKmfRids(d);
+    renderKmfKeysets(d);
+    renderKmfOps(d);
+    renderKmfLogs(d);
+    $('#kmf-updated').textContent = d && d.state && d.state.updated ? `状态更新于 ${d.state.updated}` : '';
+    updateKmfButtons();
+  }
+
+  function setKmfData(d) {
+    const current = kmfConfigCurrent(d && d.state);
+    state.kmf = { payload: d, current, draft: Object.assign({}, current) };
+  }
+
+  async function loadKmf(quiet) {
     try {
-      const d = await api('/api/features');
-      state.features = {
-        current: Object.assign({}, d.features || {}),
-        draft: Object.assign({}, d.features || {}),
-        updated: d.updated || '',
-      };
-      if (state.page === 'features') renderFeatures();
+      const d = await api('/api/kmf' + (quiet ? '' : '?refresh=1'));
+      setKmfData(d);
+      if (state.page === 'kmf') renderKmf();
     } catch (e) {
-      state.features = null;
-      if (state.page === 'features') renderFeatures();
-      if (!quiet) toast(e.message, 'error');
+      if (quiet) return;
+      state.kmf = null;
+      if (state.page === 'kmf') renderKmf();
+      toast('读取 KMF 状态失败：' + e.message, 'error');
     }
   }
 
-  $('#features-grid').addEventListener('change', (ev) => {
-    const input = ev.target.closest('.feat-toggle');
-    if (!input || !state.features) return;
-    state.features.draft[input.dataset.key] = input.checked;
-    renderFeatures();
+  const kmfTipsEl = $('#kmf-tips');
+  if (kmfTipsEl) {
+    kmfTipsEl.innerHTML = `<ul>
+      <li><strong>电台 OTAR Profile：</strong>Individual ASTRO OTAR Radio ID 填写电台自身 RID；Response Kind 选择 Immediate（FNE 不响应 DELAYED / NONE 请求）。</li>
+      <li><strong>UKEK：</strong>电台需已注入并引用与容器一致的 AES-256 UKEK（RSI、Keyset ID、SLN、KID 与本页 UKEK 元数据一致）。</li>
+      <li><strong>RID ACL：</strong>发起 OTAR 的电台需在 <a href="#/acl" class="link">RID ACL</a> 中启用，并允许请求密钥 / 重密钥（CanRequestKeys / CanRekey）及对应 KID。</li>
+      <li><strong>触发测试：</strong>在电台菜单执行 OTAR Rekey Request，关注下方操作记录与日志摘要中的 HELLO / WARM_START_CMD / REKEY_CMD / CHANGEOVER_CMD 交互；成功后控制台 codeplug 需改用新 KID。</li>
+      <li><strong>密钥容器热加载：</strong>替换 .ekc 文件后点击“重新加载密钥容器”，无需重启 FNE；修改 KMF 开关或 RSI 需保存并重启。</li>
+    </ul>`;
+  }
+
+  $('#kmf-config-grid').addEventListener('change', (ev) => {
+    if (!state.kmf) return;
+    const tgl = ev.target.closest('.kmf-toggle');
+    if (tgl) {
+      state.kmf.draft[tgl.dataset.key] = tgl.checked;
+      renderKmfConfig();
+      updateKmfButtons();
+      return;
+    }
+    const num = ev.target.closest('.kmf-int');
+    if (num) {
+      state.kmf.draft[num.dataset.key] = num.value;
+      updateKmfButtons();
+    }
   });
 
-  $('#features-reset-btn').addEventListener('click', () => {
-    if (!state.features) return;
-    state.features.draft = Object.assign({}, state.features.current);
-    renderFeatures();
+  $('#kmf-config-grid').addEventListener('input', (ev) => {
+    if (!state.kmf) return;
+    const num = ev.target.closest('.kmf-int');
+    if (!num) return;
+    state.kmf.draft[num.dataset.key] = num.value;
+    updateKmfButtons();
   });
 
-  $('#features-save-btn').addEventListener('click', async () => {
-    if (!state.features || state.featuresBusy) return;
-    const changes = featureChanges();
-    if (!Object.keys(changes).length) return;
-    state.featuresBusy = true;
-    renderFeatures();
+  $('#kmf-reset-btn').addEventListener('click', () => {
+    if (!state.kmf) return;
+    state.kmf.draft = Object.assign({}, state.kmf.current);
+    renderKmfConfig();
+    updateKmfButtons();
+  });
+
+  $('#kmf-refresh-btn').addEventListener('click', async () => {
+    if (state.kmfBusy) return;
+    state.kmfBusy = true;
+    renderKmfConfig();
+    updateKmfButtons();
     try {
-      const d = await api('/api/features/save', { method: 'POST', body: { features: changes } });
-      state.features = {
-        current: Object.assign({}, d.features || {}),
-        draft: Object.assign({}, d.features || {}),
-        updated: d.updated || '',
-      };
-      state.featuresBusy = false;
-      renderFeatures();
-      const n = (d.changed && d.changed.length) || Object.keys(changes).length;
-      toast(`已保存 ${n} 项功能开关更改${d.restarted ? '并重启 FNE' : ''}`, 'success');
-      setTimeout(() => { if (state.page === 'overview') loadOverview(true); }, 800);
+      const d = await api('/api/kmf/refresh', { method: 'POST', body: {} });
+      state.kmfBusy = false;
+      setKmfData(d);
+      renderKmf();
+      toast('已刷新 KMF 状态', 'success');
     } catch (e) {
-      state.featuresBusy = false;
-      renderFeatures();
-      toast('保存功能开关失败：' + e.message, 'error');
+      state.kmfBusy = false;
+      renderKmfConfig();
+      updateKmfButtons();
+      toast('刷新 KMF 状态失败：' + e.message, 'error');
+    }
+  });
+
+  $('#kmf-reload-btn').addEventListener('click', async () => {
+    if (state.kmfBusy) return;
+    const ok = await confirmDialog('重新加载密钥容器',
+      'FNE 将立即重新读取 key_container.ekc 中的 TEK / UKEK 密钥表，不会重启 FNE；进行中的 OTAR 流程可能受影响。确定继续吗？',
+      '重新加载');
+    if (!ok) return;
+    state.kmfBusy = true;
+    renderKmfConfig();
+    updateKmfButtons();
+    try {
+      const d = await api('/api/kmf/reload', { method: 'POST', body: {} });
+      state.kmfBusy = false;
+      setKmfData(d);
+      renderKmf();
+      toast('已重新加载密钥容器', 'success');
+    } catch (e) {
+      state.kmfBusy = false;
+      renderKmfConfig();
+      updateKmfButtons();
+      toast('重新加载密钥容器失败：' + e.message, 'error');
+    }
+  });
+
+  $('#kmf-save-btn').addEventListener('click', async () => {
+    if (!state.kmf || state.kmfBusy) return;
+    const res = kmfDraftChanges();
+    if (res.invalid) {
+      toast(res.invalid, 'error');
+      return;
+    }
+    const keys = Object.keys(res.changes);
+    if (!keys.length) return;
+    const ok = await confirmDialog('保存 KMF 配置',
+      `确定写入 /etc/dvm/fne.yml 并重启 FNE（dvmfne.service）吗？将应用 ${keys.length} 项更改：${keys.join('、')}`,
+      '保存并重启');
+    if (!ok) return;
+    state.kmfBusy = true;
+    renderKmfConfig();
+    updateKmfButtons();
+    try {
+      const d = await api('/api/kmf/config', { method: 'POST', body: { changes: res.changes } });
+      state.kmfBusy = false;
+      setKmfData(d);
+      renderKmf();
+      const n = (d.changed && d.changed.length) || keys.length;
+      toast(`已保存 ${n} 项 KMF 配置更改${d.restarted ? '并重启 FNE' : ''}`, 'success');
+    } catch (e) {
+      state.kmfBusy = false;
+      renderKmfConfig();
+      updateKmfButtons();
+      toast('保存 KMF 配置失败：' + e.message, 'error');
+    }
+  });
+
+  // 密钥编辑 / 下载 / 删除
+  function kmfFindKey(type, kId, rsiId) {
+    const d = state.kmf && state.kmf.payload;
+    const c = d && d.state && d.state.container;
+    if (!c) return null;
+    const list = type === 'tek' ? (c.teks || []) : type === 'ukek' ? (c.ukeks || []) : (c.llas || []);
+    return list.find(k => Number(k.kId) === Number(kId) && (type === 'tek' || Number(k.rsiId || 0) === Number(rsiId || 0))) || null;
+  }
+
+  function randomKeyHex(bytes) {
+    const arr = new Uint8Array(bytes || 32);
+    crypto.getRandomValues(arr);
+    return Array.from(arr, b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function openKeyModal(type, key) {
+    const meta = kmfKeyType(type);
+    const editing = !!key;
+    state.kmfKeyEditing = editing
+      ? { type, editing: true, originalKId: Number(key.kId || 0), originalRsiId: Number(key.rsiId || 0) }
+      : { type, editing: false };
+    $('#key-modal-title').textContent = editing ? `编辑 ${meta.label}` : `新增 ${meta.label}`;
+    $('#k-type').value = type;
+    $('#k-name').value = key ? (key.name || '') : '';
+    $('#k-keyset').value = key && key.keysetId != null ? key.keysetId : 1;
+    $('#k-sln').value = key && key.sln != null ? key.sln : 1;
+    $('#k-alg').value = key && key.algId != null ? key.algId : 132;
+    $('#k-kid').value = key && key.kId != null ? key.kId : 1;
+    $('#k-rsi').value = key && key.rsiId != null ? key.rsiId : '';
+    $('#k-rsi-row').style.display = type === 'tek' ? 'none' : '';
+    $('#k-key').value = editing ? '' : randomKeyHex(32);
+    $('#k-key').type = editing ? 'password' : 'text';
+    $('#k-key-toggle').textContent = editing ? '显示' : '隐藏';
+    $('#k-key-hint').textContent = editing
+      ? '留空表示保持现有密钥值；填写则用新值替换。密钥只写入加密容器，不会写入日志或状态文件。'
+      : '已自动生成随机 AES-256 密钥（可点击“随机生成”重新生成，或粘贴现有密钥）。密钥只写入加密容器，不会写入日志或状态文件。';
+    $('#key-form-error').textContent = '';
+    $('#key-modal').classList.remove('hidden');
+    setTimeout(() => { const el = $('#k-name'); if (el) el.focus(); }, 30);
+  }
+
+  function closeKeyModal() {
+    $('#key-modal').classList.add('hidden');
+    state.kmfKeyEditing = null;
+  }
+
+  $('#kmf-key-add-tek').addEventListener('click', () => openKeyModal('tek', null));
+  $('#kmf-key-add-ukek').addEventListener('click', () => openKeyModal('ukek', null));
+  $('#kmf-key-add-lla').addEventListener('click', () => openKeyModal('lla', null));
+  $('#key-modal-close').addEventListener('click', closeKeyModal);
+  $('#key-modal-cancel').addEventListener('click', closeKeyModal);
+  $('#key-modal').addEventListener('mousedown', (ev) => { if (ev.target === $('#key-modal')) closeKeyModal(); });
+  $('#k-key-toggle').addEventListener('click', () => {
+    const el = $('#k-key');
+    const show = el.type === 'password';
+    el.type = show ? 'text' : 'password';
+    $('#k-key-toggle').textContent = show ? '隐藏' : '显示';
+  });
+  $('#k-key-random').addEventListener('click', () => {
+    const el = $('#k-key');
+    el.value = randomKeyHex(32);
+    el.type = 'text';
+    $('#k-key-toggle').textContent = '隐藏';
+  });
+
+  $('#key-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const editing = state.kmfKeyEditing;
+    if (!editing) return;
+    const type = editing.type;
+    const name = $('#k-name').value.trim();
+    const keysetId = Number($('#k-keyset').value);
+    const sln = Number($('#k-sln').value);
+    const algId = Number($('#k-alg').value);
+    const kId = Number($('#k-kid').value);
+    const rsiId = type === 'tek' ? 0 : Number($('#k-rsi').value);
+    const keyHex = $('#k-key').value.trim();
+    const fail = (msg) => { $('#key-form-error').textContent = msg; };
+    if (!name) return fail('请输入名称');
+    if (!Number.isInteger(keysetId) || keysetId < 1 || keysetId > 15) return fail('Keyset ID 取值 1 - 15');
+    if (!Number.isInteger(sln) || sln < 0 || sln > 4095) return fail('SLN 取值 0 - 4095');
+    if (!Number.isInteger(algId) || algId < 0 || algId > 255) return fail('算法 ID 取值 0 - 255');
+    if (!Number.isInteger(kId) || kId < 0 || kId > 65535) return fail('Key ID 取值 0 - 65535');
+    if (type !== 'tek' && (!Number.isInteger(rsiId) || rsiId < 1 || rsiId > 16777215)) return fail('RSI 取值 1 - 16777215');
+    if (!editing.editing && !keyHex) return fail('新增密钥时必须填写密钥值');
+    if (keyHex && !/^[0-9A-Fa-f\s:_-]+$/.test(keyHex)) return fail('密钥必须是十六进制字符串');
+    const body = {
+      key: { type, name, keysetId, sln, algId, kId, rsiId, key: keyHex },
+    };
+    if (editing.editing) {
+      body.original = { kId: editing.originalKId, rsiId: editing.originalRsiId };
+    }
+    const btn = $('#key-save-btn');
+    btn.disabled = true;
+    fail('');
+    try {
+      const d = await api('/api/kmf/keys', { method: 'POST', body });
+      setKmfData(d);
+      renderKmf();
+      closeKeyModal();
+      toast(editing.editing ? '密钥已更新并热加载' : '密钥已添加并热加载', 'success');
+    } catch (e) {
+      fail(e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  function safeKmfDownloadName(name) {
+    const fallback = 'kmf-export.ekc';
+    if (typeof name !== 'string') return fallback;
+    const cleaned = name.replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '_').replace(/^\.+/, '').trim();
+    return cleaned || fallback;
+  }
+
+  function downloadKmfContainer(c) {
+    if (!c || !c.data) throw new Error('服务器没有返回密钥容器');
+    const bin = atob(c.data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = safeKmfDownloadName(c.filename);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  }
+
+  $('#kmf-export-all').addEventListener('click', async () => {
+    const ok = await confirmDialog('导出全部密钥',
+      '将把密钥容器中的全部 TEK / UKEK / LLA 导出为 KFDtool 1.0 容器（.ekc，使用当前密钥容器密码加密）。请妥善保管下载文件。',
+      '导出全部');
+    if (!ok) return;
+    try {
+      const d = await api('/api/kmf/export', { method: 'POST', body: { all: true } });
+      downloadKmfContainer(d && d.container);
+      toast(`已导出 ${((d.container && d.container.count) || 0)} 个密钥（1.0 容器）`, 'success');
+    } catch (e) {
+      toast('导出密钥失败：' + e.message, 'error');
+    }
+  });
+
+  $('#kmf-keys-tbody').addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-kmf-action]');
+    if (!btn) return;
+    const action = btn.dataset.kmfAction;
+    const type = btn.dataset.type;
+    const kId = Number(btn.dataset.kid || 0);
+    const rsiId = Number(btn.dataset.rsi || 0);
+    const key = kmfFindKey(type, kId, rsiId);
+    const meta = kmfKeyType(type);
+    if (action === 'edit') {
+      if (key) openKeyModal(type, key);
+      return;
+    }
+    if (action === 'delete') {
+      const ok = await confirmDialog(`删除 ${meta.label}`,
+        `确定从密钥容器中删除 ${meta.label} ${kmfKidLabel(kId)}${rsiId ? `（RSI ${rsiId}）` : ''}？此操作会重新加密容器并热加载 FNE。`,
+        '删除');
+      if (!ok) return;
+      try {
+        const d = await api('/api/kmf/keys/delete', { method: 'POST', body: { type, kId, rsiId } });
+        setKmfData(d);
+        renderKmf();
+        toast('密钥已删除并热加载', 'success');
+      } catch (e) {
+        toast('删除密钥失败：' + e.message, 'error');
+      }
+      return;
+    }
+    if (action === 'export') {
+      const ok = await confirmDialog('下载密钥容器',
+        `将以 KFDtool 1.0 容器（.ekc，使用当前密钥容器密码加密）下载 ${meta.label} ${kmfKidLabel(kId)}${rsiId ? `（RSI ${rsiId}）` : ''}。请妥善保管下载文件。`,
+        '确认下载');
+      if (!ok) return;
+      try {
+        const d = await api('/api/kmf/export', { method: 'POST', body: { type, kId, rsiId } });
+        downloadKmfContainer(d && d.container);
+        toast('密钥容器已下载（1.0 格式）', 'success');
+      } catch (e) {
+        toast('下载密钥失败：' + e.message, 'error');
+      }
+    }
+  });
+
+  // RID 密钥策略 / 远程下发 / Keyset
+  $('#kmf-rid-select').addEventListener('change', (ev) => {
+    state.kmfRid = ev.target.value || null;
+    renderKmfRids(state.kmf && state.kmf.payload);
+  });
+
+  async function refreshKmfRids() {
+    try {
+      const d = await api('/api/kmf/refresh', { method: 'POST', body: {} });
+      setKmfData(d);
+      renderKmf();
+      toast('已刷新 RID 密钥策略', 'success');
+    } catch (e) {
+      toast('刷新 RID 失败：' + e.message, 'error');
+    }
+  }
+  $('#kmf-rid-policy-refresh').addEventListener('click', refreshKmfRids);
+
+  function selectedKmFKids() {
+    return Array.from(document.querySelectorAll('.kmf-kid-check:checked')).map(el => Number(el.value));
+  }
+
+  async function saveRidKids(kids, label) {
+    if (state.kmfRid == null) throw new Error('请选择 RID');
+    const rid = Number(state.kmfRid);
+    const ok = await confirmDialog(label,
+      `将 RID ${rid} 的允许 KID 设置为 ${kids.length ? kids.join(', ') : '空'}。此操作会写入 FNE RID ACL 并同步到基站。确定继续吗？`,
+      '保存');
+    if (!ok) return;
+    try {
+      const d = await api('/api/kmf/ridpolicy', { method: 'POST', body: { rid, allowedKIds: kids } });
+      setKmfData(d);
+      renderKmf();
+      toast('RID 密钥策略已保存', 'success');
+    } catch (e) {
+      toast('保存 RID 密钥策略失败：' + e.message, 'error');
+    }
+  }
+
+  $('#kmf-rid-save-kids').addEventListener('click', () => saveRidKids(selectedKmFKids(), '保存允许的 KID').catch(e => toast(e.message, 'error')));
+  $('#kmf-rid-single-kid').addEventListener('click', () => {
+    const kids = selectedKmFKids();
+    if (kids.length !== 1) {
+      toast('请只勾选一个 KID', 'error');
+      return;
+    }
+    saveRidKids(kids, '设置当前使用的密钥').catch(e => toast(e.message, 'error'));
+  });
+
+  $('#kmf-rekey-btn').addEventListener('click', async () => {
+    if (state.kmfRid == null) {
+      toast('请选择目标 RID', 'error');
+      return;
+    }
+    const rid = Number(state.kmfRid);
+    const ok = await confirmDialog('远程下发密钥',
+      `将通过 OTAR 向 RID ${rid} 远程下发密钥。若电台空闲，FNE 会先寻呼建立数据通道，然后执行 Warm Start / Rekey。过程中请保持电台开机。确定继续吗？`,
+      '开始下发');
+    if (!ok) return;
+    try {
+      const d = await api('/api/kmf/rekey', { method: 'POST', body: { rid } });
+      setKmfData(d);
+      renderKmf();
+      toast(`已向 RID ${rid} 发起远程密钥下发`, 'success');
+    } catch (e) {
+      toast('远程下发失败：' + e.message, 'error');
+    }
+  });
+
+  $('#kmf-keyset-save').addEventListener('click', async () => {
+    const rsi = Number($('#kmf-keyset-rsi').value);
+    const keyset = Number($('#kmf-keyset-value').value);
+    if (!Number.isInteger(rsi) || rsi < 1 || rsi > 16777215) {
+      toast('RSI 取值 1 - 16777215', 'error');
+      return;
+    }
+    const ok = await confirmDialog('设置当前 Keyset',
+      `将 RSI ${rsi} 的当前 Keyset 设置为 ${keyset}。下一次 OTAR 会写入另一个 Keyset，并在 Changeover 后切换。确定继续吗？`,
+      '保存');
+    if (!ok) return;
+    try {
+      const d = await api('/api/kmf/keyset', { method: 'POST', body: { rsi, keyset } });
+      setKmfData(d);
+      renderKmf();
+      toast('当前 Keyset 已保存', 'success');
+    } catch (e) {
+      toast('保存 Keyset 失败：' + e.message, 'error');
     }
   });
 
@@ -1929,11 +2897,24 @@
     tickClock();
     setInterval(tickClock, 1000);
     setInterval(poll, 3000);
-    if (!location.hash) location.hash = '#/overview';
+    if (KMF_ONLY) location.hash = '#/kmf';
+    else if (!location.hash) location.hash = '#/overview';
     route();
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    if (KMF_ONLY) {
+      document.body.classList.add('kmf-only');
+      document.title = 'DVM KMF 密钥管理平台';
+      const bt = $('.brand-title');
+      if (bt) bt.textContent = 'DVM KMF';
+      const bs = $('.brand-sub');
+      if (bs) bs.textContent = '密钥管理平台';
+      const lt = $('#login-form .login-title');
+      if (lt) lt.textContent = 'DVM KMF 密钥管理平台';
+      const ls = $('#login-form .login-sub');
+      if (ls) ls.textContent = '密钥管理平台 · 管理登录';
+    }
     initAuth();
   });
 })();

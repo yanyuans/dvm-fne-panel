@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch DVM web panel KMF control requests
+After=dvm-web.service
+
+[Path]
+PathChanged=/var/lib/dvm-web/kmf-request.json
+Unit=dvm-kmf.service
+
+[Install]
+WantedBy=multi-user.target

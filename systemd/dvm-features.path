@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch DVM FNE feature switch request
+
+[Path]
+PathChanged=/var/lib/dvm-web/features-request.json
+Unit=dvm-features.service
+
+[Install]
+WantedBy=multi-user.target

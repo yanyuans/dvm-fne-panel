@@ -7,6 +7,7 @@
   * 提供静态前端页面（static/index.html）。
 """
 
+import base64
 import hashlib
 import hmac
 import http.cookies
@@ -26,7 +27,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONFIG_PATH = os.environ.get("DVM_WEB_CONFIG", "/etc/dvm-web/config.json")
 STATE_DIR = os.environ.get("DVM_WEB_STATE", "/var/lib/dvm-web")
-AUTH_PATH = os.path.join(STATE_DIR, "auth.json")
+KMF_ONLY = os.environ.get("DVM_WEB_MODE", "full").strip().lower() == "kmf"
+AUTH_PATH = os.environ.get("DVM_WEB_AUTH") or os.path.join(STATE_DIR, "auth.json")
+SESSION_COOKIE = "dvm_kmf_session" if KMF_ONLY else "dvm_session"
 REMARKS_PATH = os.path.join(STATE_DIR, "remarks.json")
 PBKDF2_ITERATIONS = 200000
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -150,6 +153,9 @@ class FneClient:
 
     def put(self, path, payload=None):
         return self.request("PUT", path, payload if payload is not None else {})
+
+    def post(self, path, payload=None):
+        return self.request("POST", path, payload if payload is not None else {})
 
 
 FNE = None
@@ -320,12 +326,36 @@ TG_TYPES_PATH = os.path.join(STATE_DIR, "tg-types.json")
 FEATURES_REQ_PATH = os.path.join(STATE_DIR, "features-request.json")
 FEATURES_RES_PATH = os.path.join(STATE_DIR, "features-result.json")
 FEATURES_STATE_PATH = os.path.join(STATE_DIR, "features-state.json")
+CONFIG_REQ_PATH = os.path.join(STATE_DIR, "config-request.json")
+CONFIG_RES_PATH = os.path.join(STATE_DIR, "config-result.json")
+CONFIG_STATE_PATH = os.path.join(STATE_DIR, "config-state.json")
 FEATURE_KEYS = (
     "allowDMRTraffic", "allowP25Traffic", "allowP25P2Traffic", "allowNXDNTraffic",
     "allowAnalogTraffic", "privateCallRouting.enable", "filterTerminators", "logDenials",
     "restrictGrantToAffiliatedOnly", "disallowRadioMonitor", "disallowInCallCtrl",
     "enableRIDInCallCtrl", "disallowCallTerm", "disallowAdjStsBcast",
     "disallowExtAdjStsBcast", "allowConvSiteAffOverride",
+)
+KMF_REQ_PATH = os.path.join(STATE_DIR, "kmf-request.json")
+KMF_RES_PATH = os.path.join(STATE_DIR, "kmf-result.json")
+KMF_STATE_PATH = os.path.join(STATE_DIR, "kmf-state.json")
+# FNE 的 SubscriberOperationStore 只在内存中保留操作记录（默认 5 分钟），
+# 服务重启也会清空；Web 端把 KMM / OTAR 操作快照落盘，避免记录“过一会就消失”。
+KMF_HISTORY_PATH = os.path.join(STATE_DIR, "kmf-operations.json")
+KMF_HISTORY_LIMIT = 200
+KMF_OPERATIONS_SHOWN = 40
+KMF_HISTORY_LOCK = threading.Lock()
+KMF_HISTORY_INTERVAL = 30
+KMF_BOOL_CHANGES = {
+    "kmf.enable", "kmf.warmStart", "kmf.changeoverAfterRekey", "kmf.debug",
+    "kmf.allowRID0", "kmf.forgeSrcLLId", "kmf.encKeyRequest",
+    "crypto_container.enable",
+}
+KMF_INT_CHANGES = {"kmf.rsi": (1, 16777215), "crypto_container.time": (1, 86400)}
+KMF_LOG_RE = re.compile(
+    r"(P25, KMM|OTAR KMF|crypto lookup|Warm-Start|Warm Start|KMM Services|"
+    r"KMM response|REKEY_CMD|WARM_START_CMD|KMM_Rekey|KMM_Rekey_)",
+    re.IGNORECASE,
 )
 
 
@@ -842,6 +872,484 @@ def save_features(changes, timeout=25):
     return res
 
 
+def fetch_config():
+    try:
+        with open(CONFIG_STATE_PATH, "r", encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        raise ValueError("尚未读取到 FNE 配置状态（请确认 dvm-config.path 服务已部署）")
+    if not isinstance(st, dict) or not isinstance(st.get("sections"), list):
+        raise ValueError("FNE 配置状态文件格式无效")
+    return {"sections": st.get("sections") or [], "updated": st.get("updated", ""),
+            "total": st.get("total")}
+
+
+def save_config(changes, timeout=40):
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("没有需要保存的配置更改")
+    clean = {}
+    for path, val in changes.items():
+        if not isinstance(path, str) or not path or "\n" in path:
+            raise ValueError("配置项名称无效")
+        if isinstance(val, bool):
+            clean[path] = val
+        elif isinstance(val, int):
+            clean[path] = val
+        elif isinstance(val, float):
+            clean[path] = val
+        elif isinstance(val, str) and len(val) <= 4096:
+            clean[path] = val
+        else:
+            raise ValueError("配置项值无效: %s" % path)
+    nonce = secrets.token_hex(8)
+    try:
+        os.unlink(CONFIG_RES_PATH)
+    except OSError:
+        pass
+    tmp = CONFIG_REQ_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"changes": clean, "nonce": nonce}, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CONFIG_REQ_PATH)
+    deadline = time.time() + timeout
+    res = None
+    while time.time() < deadline:
+        try:
+            with open(CONFIG_RES_PATH, "r", encoding="utf-8") as f:
+                cur = json.load(f)
+            if isinstance(cur, dict) and cur.get("nonce") == nonce:
+                res = cur
+                break
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.25)
+    if res is None:
+        raise ValueError("等待 FNE 应用配置超时（请确认 dvm-config.path 服务已启用）")
+    if not res.get("ok"):
+        raise ValueError("FNE 配置应用失败: %s" % (res.get("error") or "未知错误"))
+    return res
+
+
+def _write_kmf_request(payload):
+    tmp = KMF_REQ_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, KMF_REQ_PATH)
+
+
+def request_kmf(action, extra=None, timeout=30):
+    nonce = secrets.token_hex(8)
+    try:
+        os.unlink(KMF_RES_PATH)
+    except OSError:
+        pass
+    payload = {"action": action, "nonce": nonce}
+    if extra:
+        payload.update(extra)
+    _write_kmf_request(payload)
+    deadline = time.time() + timeout
+    res = None
+    retried = False
+    while time.time() < deadline:
+        try:
+            with open(KMF_RES_PATH, "r", encoding="utf-8") as f:
+                cur = json.load(f)
+            if isinstance(cur, dict) and cur.get("nonce") == nonce:
+                res = cur
+                break
+        except (OSError, ValueError):
+            pass
+        if not retried and time.time() >= deadline - timeout + 15:
+            # systemd may collapse a request written while the helper is still
+            # running; rewriting the file retriggers the path unit
+            retried = True
+            _write_kmf_request(payload)
+        time.sleep(0.25)
+    if res is None:
+        raise ValueError("等待 KMF 控制服务响应超时（请确认 dvm-kmf.path 服务已启用）")
+    if not res.get("ok"):
+        raise ValueError("KMF 操作失败: %s" % (res.get("error") or "未知错误"))
+    return res
+
+
+def load_kmf_state_file():
+    try:
+        with open(KMF_STATE_PATH, "r", encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return st if isinstance(st, dict) else None
+
+
+def _kmf_op_key(op):
+    """操作快照去重键：FNE 重启后 operationId 会从 1 重新计数，必须带上 createdAt。"""
+    try:
+        created = int(op.get("createdAt") or 0)
+    except (TypeError, ValueError):
+        created = 0
+    return (created, str(op.get("operationId") or ""),
+            str(op.get("operation") or ""), str(op.get("targetId") or ""))
+
+
+def _kmf_op_int(op, name):
+    try:
+        return int(op.get(name) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _kmf_op_rank(op):
+    """判断两个同键快照哪个更新：已完成状态优先，其次看完成时间。"""
+    state = str(op.get("state") or "").lower()
+    final = state in ("completed", "complete", "success", "succeeded", "failed",
+                      "error", "timeout", "timed-out", "expired", "cancelled", "rejected")
+    return (1 if final else 0, _kmf_op_int(op, "completedAt"))
+
+
+def load_kmf_operations():
+    try:
+        with open(KMF_HISTORY_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    raw = data.get("operations") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [op for op in raw if isinstance(op, dict) and op.get("operation")]
+
+
+def merge_kmf_operations(current):
+    """把本次 FNE 快照合并进落盘历史（同一操作只留最新状态，最多 KMF_HISTORY_LIMIT 条）。"""
+    if not isinstance(current, list):
+        current = []
+    with KMF_HISTORY_LOCK:
+        stored = load_kmf_operations()
+        merged = {}
+        for op in stored:
+            merged[_kmf_op_key(op)] = op
+        changed = len(stored) > KMF_HISTORY_LIMIT
+        for op in current:
+            if not isinstance(op, dict) or not op.get("operation"):
+                continue
+            key = _kmf_op_key(op)
+            prev = merged.get(key)
+            if prev is None or _kmf_op_rank(op) > _kmf_op_rank(prev):
+                changed = True
+            if prev is None or _kmf_op_rank(op) >= _kmf_op_rank(prev):
+                merged[key] = op
+        operations = sorted(
+            merged.values(),
+            key=lambda o: (_kmf_op_int(o, "createdAt"), _kmf_op_int(o, "operationId")),
+            reverse=True,
+        )[:KMF_HISTORY_LIMIT]
+        if changed:
+            try:
+                _atomic_write_json(KMF_HISTORY_PATH, {
+                    "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "operations": operations,
+                }, 0o644)
+            except (OSError, TypeError, ValueError):
+                # 状态目录不可写时不影响页面实时显示，只是本次无法落盘
+                pass
+        return operations
+
+
+def normalize_kmf_operations(raw_ops):
+    operations = []
+    for op in raw_ops or []:
+        if not isinstance(op, dict):
+            continue
+        name = str(op.get("operation", ""))
+        low = name.lower()
+        if not ("kmm" in low or "rekey" in low or "otar" in low or "changeover" in low):
+            continue
+        operations.append({
+            "operationId": op.get("operationId"),
+            "protocol": op.get("protocol", ""),
+            "operation": name,
+            "state": op.get("state", ""),
+            "targetId": op.get("targetId"),
+            "peerId": op.get("peerId"),
+            "requestValue": op.get("requestValue"),
+            "resultValue": op.get("resultValue"),
+            "createdAt": op.get("createdAt"),
+            "completedAt": op.get("completedAt"),
+        })
+    operations.sort(key=lambda x: (_kmf_op_int(x, "createdAt"), _kmf_op_int(x, "operationId")), reverse=True)
+    return operations
+
+
+def collect_kmf_operations():
+    """后台定期采集 FNE 操作快照并落盘，页面未打开时也不会漏记。"""
+    try:
+        op_res = FNE.get("/rid/operation/last/64")
+    except FneError:
+        return []
+    raw_ops = op_res.get("operations") if isinstance(op_res.get("operations"), list) else []
+    return merge_kmf_operations(normalize_kmf_operations(raw_ops))
+
+
+def kmf_history_worker():
+    while not SHUTDOWN.is_set():
+        try:
+            collect_kmf_operations()
+        except Exception:  # noqa: BLE001 - 后台采集不能影响主服务
+            pass
+        SHUTDOWN.wait(KMF_HISTORY_INTERVAL)
+
+
+def fetch_kmf_payload():
+    state = load_kmf_state_file()
+    if state is None:
+        request_kmf("refresh", timeout=15)
+        state = load_kmf_state_file()
+        if state is None:
+            raise ValueError("尚未读取到 KMF 状态（请确认 dvm-kmf-ctl 已安装并初始化）")
+    errors = []
+    live = {}
+    rids = []
+    try:
+        stats = FNE.get("/stats")
+        tll = stats.get("tableLastLoad") if isinstance(stats.get("tableLastLoad"), dict) else {}
+        live = {
+            "cryptoKeyTotalEntries": stats.get("cryptoKeyTotalEntries"),
+            "cryptoKeyLastLoadTime": tll.get("cryptoKeyLastLoadTime", ""),
+        }
+    except FneError as e:
+        errors.append("stats: %s" % e)
+    try:
+        acl = fetch_rid_acl()
+        rids = acl.get("rids", [])
+    except (FneError, ValueError) as e:
+        errors.append("rids: %s" % e)
+    operations = []
+    try:
+        op_res = FNE.get("/rid/operation/last/64")
+        raw_ops = op_res.get("operations") if isinstance(op_res.get("operations"), list) else []
+        operations = normalize_kmf_operations(raw_ops)
+    except FneError as e:
+        errors.append("operations: %s" % e)
+    # FNE 只保留最近约 5 分钟的操作记录且重启即清空，这里合并 Web 端落盘历史
+    operations = merge_kmf_operations(operations)[:KMF_OPERATIONS_SHOWN]
+    log_lines = []
+    try:
+        log_path = resolve_log_path("DVM")
+        if log_path and os.path.isfile(log_path):
+            for line in tail_lines(log_path, 4000):
+                if not KMF_LOG_RE.search(line):
+                    continue
+                if len(line) > 600:
+                    line = line[:600] + "…"
+                log_lines.append(line)
+            log_lines = log_lines[-60:]
+    except OSError:
+        pass
+    return {"ok": True, "state": state, "live": live, "rids": rids, "operations": operations, "logs": log_lines, "errors": errors}
+
+
+def save_kmf_config(changes, timeout=40):
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("没有需要保存的 KMF 配置更改")
+    clean = {}
+    for key, val in changes.items():
+        if key in KMF_BOOL_CHANGES:
+            if not isinstance(val, bool):
+                raise ValueError("%s 必须是布尔值" % key)
+            clean[key] = val
+        elif key in KMF_INT_CHANGES:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError("%s 必须是整数" % key)
+            lo, hi = KMF_INT_CHANGES[key]
+            if val < lo or val > hi:
+                raise ValueError("%s 取值范围为 %d - %d" % (key, lo, hi))
+            clean[key] = val
+        else:
+            raise ValueError("不支持的 KMF 配置项: %s" % key)
+    return request_kmf("save", {"changes": clean}, timeout=timeout)
+
+
+KMF_KEY_TYPES = {"tek": "TEK", "ukek": "UKEK", "lla": "LLA"}
+
+
+def _clean_kmf_key(data):
+    if not isinstance(data, dict):
+        raise ValueError("缺少密钥数据")
+    kind = str(data.get("type", "")).lower()
+    if kind not in KMF_KEY_TYPES:
+        raise ValueError("密钥类型必须是 TEK、UKEK 或 LLA")
+    name = str(data.get("name", "")).strip()
+    if not name or len(name) > 64:
+        raise ValueError("名称必须为 1 - 64 个字符")
+    def as_int(key, lo, hi, label):
+        val = data.get(key)
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError("%s 必须是整数" % label)
+        if val < lo or val > hi:
+            raise ValueError("%s 取值范围为 %d - %d" % (label, lo, hi))
+        return val
+    out = {
+        "type": kind,
+        "name": name,
+        "keysetId": as_int("keysetId", 1, 15, "Keyset ID"),
+        "sln": as_int("sln", 0, 4095, "SLN"),
+        "algId": as_int("algId", 0, 255, "算法 ID"),
+        "kId": as_int("kId", 0, 65535, "Key ID"),
+        "rsiId": 0 if kind == "tek" else as_int("rsiId", 1, 16777215, "RSI"),
+    }
+    key_hex = re.sub(r"[\s:_-]", "", str(data.get("key", ""))).upper()
+    if key_hex:
+        if not re.fullmatch(r"[0-9A-F]+", key_hex) or len(key_hex) % 2:
+            raise ValueError("密钥必须是十六进制字符串")
+        if len(key_hex) not in (32, 48, 64):
+            raise ValueError("密钥长度必须为 16 / 24 / 32 字节（32 / 48 / 64 个十六进制字符）")
+        if out["algId"] == 132 and len(key_hex) != 64:
+            raise ValueError("AES-256 密钥必须为 64 个十六进制字符")
+    out["key"] = key_hex
+    return out
+
+
+def save_kmf_key(body):
+    if not isinstance(body, dict):
+        raise ValueError("请求格式无效")
+    key = _clean_kmf_key(body.get("key"))
+    extra = {"type": key["type"], "key": key}
+    original = body.get("original")
+    if isinstance(original, dict):
+        if isinstance(original.get("kId"), int) and not isinstance(original.get("kId"), bool):
+            extra["originalKId"] = original["kId"]
+        if isinstance(original.get("rsiId"), int) and not isinstance(original.get("rsiId"), bool):
+            extra["originalRsiId"] = original["rsiId"]
+    return request_kmf("key_set", extra, timeout=45)
+
+
+def delete_kmf_key(body):
+    if not isinstance(body, dict):
+        raise ValueError("请求格式无效")
+    kind = str(body.get("type", "")).lower()
+    if kind not in KMF_KEY_TYPES:
+        raise ValueError("密钥类型无效")
+    k_id = body.get("kId")
+    rsi_id = body.get("rsiId", 0)
+    if isinstance(k_id, bool) or not isinstance(k_id, int) or not (0 <= k_id <= 65535):
+        raise ValueError("Key ID 无效")
+    if isinstance(rsi_id, bool) or not isinstance(rsi_id, int):
+        raise ValueError("RSI 无效")
+    return request_kmf("key_delete", {"type": kind, "kId": k_id, "rsiId": rsi_id}, timeout=45)
+
+
+KMF_STORE_NAME_RE = re.compile(r"kmf-export-[A-Za-z0-9_-]{1,64}\.ekc")
+KMF_BAD_NAME_CHARS = set('\\/:*?"<>|')
+
+
+def _safe_kmf_download_name(raw, fallback):
+    """Validate the browser download name produced by dvm-kmf-ctl."""
+    if not isinstance(raw, str):
+        return fallback
+    name = raw.strip()
+    if not name or len(name) > 160 or not name.lower().endswith(".ekc"):
+        return fallback
+    if any(ch in KMF_BAD_NAME_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in name):
+        return fallback
+    if name in (".", ".."):
+        return fallback
+    return name
+
+
+def export_kmf_key(body):
+    if not isinstance(body, dict):
+        raise ValueError("请求格式无效")
+    if body.get("all"):
+        res = request_kmf("key_export", {"all": True}, timeout=45)
+    else:
+        kind = str(body.get("type", "")).lower()
+        if kind not in KMF_KEY_TYPES:
+            raise ValueError("密钥类型无效")
+        k_id = body.get("kId")
+        rsi_id = body.get("rsiId", 0)
+        if isinstance(k_id, bool) or not isinstance(k_id, int) or not (0 <= k_id <= 65535):
+            raise ValueError("Key ID 无效")
+        if isinstance(rsi_id, bool) or not isinstance(rsi_id, int):
+            raise ValueError("RSI 无效")
+        res = request_kmf("key_export", {"type": kind, "kId": k_id, "rsiId": rsi_id}, timeout=45)
+    name = str(res.get("exportFile", ""))
+    if not KMF_STORE_NAME_RE.fullmatch(name):
+        raise ValueError("KMF 导出的容器文件名无效")
+    download_name = _safe_kmf_download_name(res.get("downloadName"), name)
+    path = os.path.join(STATE_DIR, name)
+    try:
+        with open(path, "rb") as f:
+            blob = f.read()
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return {
+        "filename": download_name,
+        "data": base64.b64encode(blob).decode("ascii"),
+        "size": len(blob),
+        "count": res.get("count"),
+        "format": res.get("format"),
+    }
+
+
+def set_kmf_keyset(body):
+    if not isinstance(body, dict):
+        raise ValueError("请求格式无效")
+    rsi = body.get("rsi")
+    keyset = body.get("keyset")
+    if isinstance(rsi, bool) or not isinstance(rsi, int) or not (1 <= rsi <= 16777215):
+        raise ValueError("RSI 取值范围为 1 - 16777215")
+    if isinstance(keyset, bool) or not isinstance(keyset, int) or not (1 <= keyset <= 15):
+        raise ValueError("Keyset 取值范围为 1 - 15")
+    return request_kmf("keyset_set", {"rsi": rsi, "keyset": keyset}, timeout=30)
+
+
+def set_rid_key_policy(body):
+    if not isinstance(body, dict):
+        raise ValueError("请求格式无效")
+    rid = body.get("rid")
+    if isinstance(rid, bool) or not isinstance(rid, int) or not (1 <= rid <= 4294967295):
+        raise ValueError("RID 无效")
+    raw = body.get("allowedKIds")
+    if not isinstance(raw, list):
+        raise ValueError("allowedKIds 必须是数组")
+    allowed = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int) or not (0 <= item <= 65535):
+            raise ValueError("allowedKIds 只能包含 0 - 65535 的整数")
+        if item not in allowed:
+            allowed.append(item)
+    current = fetch_rid_acl()
+    entry = next((r for r in current.get("rids", []) if int(r.get("rid", 0)) == rid), None)
+    if entry is None:
+        raise ValueError("RID %u 不在 ACL 中" % rid)
+    FNE.put("/rid/add", {
+        "rid": rid,
+        "enabled": bool(entry.get("enabled", True)),
+        "alias": entry.get("alias", "") or "",
+        "canRequestKeys": bool(entry.get("canRequestKeys", False)),
+        "canRekey": bool(entry.get("canRekey", False)),
+        "allowedKIds": allowed,
+    })
+    FNE.get("/rid/commit")
+    return fetch_rid_acl()
+
+
+def request_remote_rekey(body):
+    if not isinstance(body, dict):
+        raise ValueError("请求格式无效")
+    rid = body.get("rid")
+    if isinstance(rid, bool) or not isinstance(rid, int) or not (1 <= rid <= 4294967295):
+        raise ValueError("RID 无效")
+    return FNE.put("/p25/kmf/rekey", {"rid": rid})
+
+
 # ---------------------------------------------------------------------------
 #  登录凭据（PBKDF2 哈希存储于 /var/lib/dvm-web/auth.json）与设备备注
 # ---------------------------------------------------------------------------
@@ -996,7 +1504,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _session_token(self):
         c = self._cookies()
-        return c["dvm_session"].value if "dvm_session" in c else None
+        return c[SESSION_COOKIE].value if SESSION_COOKIE in c else None
 
     def _authed(self):
         return session_valid(self._session_token())
@@ -1039,7 +1547,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         qs, path = self._query()
         if path == "/api/me":
-            return self._send_json({"authenticated": self._authed(), "username": load_auth()["username"]})
+            return self._send_json({
+                "authenticated": self._authed(),
+                "username": load_auth()["username"],
+                "setupRequired": KMF_ONLY and not os.path.exists(AUTH_PATH),
+            })
         if not path.startswith("/api/"):
             return self._serve_static(path)
         if not self._authed():
@@ -1060,9 +1572,11 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         if path == "/api/login":
             return self._api_login(body)
+        if path == "/api/setup":
+            return self._api_setup(body)
         if path == "/api/logout":
             drop_session(self._session_token() or "")
-            return self._send_json({"ok": True}, 200, [("Set-Cookie", "dvm_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
+            return self._send_json({"ok": True}, 200, [("Set-Cookie", "%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict" % SESSION_COOKIE)])
         if not self._authed():
             return self._send_json({"ok": False, "error": "未登录或会话已过期"}, 401)
         if body is None:
@@ -1099,6 +1613,10 @@ class Handler(BaseHTTPRequestHandler):
                 data = f.read()
         except OSError:
             return self._send_json({"ok": False, "error": "not found"}, 404)
+        if rel == "index.html" and KMF_ONLY:
+            marker = b"<head>"
+            if marker in data:
+                data = data.replace(marker, marker + b'\n<script>window.DVM_KMF_ONLY=true;</script>', 1)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
@@ -1114,6 +1632,8 @@ class Handler(BaseHTTPRequestHandler):
     def _api_login(self, body):
         if not isinstance(body, dict):
             return self._send_json({"ok": False, "error": "请求体不是合法 JSON"}, 400)
+        if KMF_ONLY and not os.path.exists(AUTH_PATH):
+            return self._send_json({"ok": False, "error": "请先完成管理员账号初始化"}, 400)
         password = body.get("password", "")
         if not isinstance(password, str):
             password = ""
@@ -1122,12 +1642,41 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(0.6)
             return self._send_json({"ok": False, "error": "用户名或密码错误"}, 401)
         token = new_session()
-        cookie = "dvm_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d" % (token, SESSION_TTL)
+        cookie = "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d" % (SESSION_COOKIE, token, SESSION_TTL)
+        return self._send_json({"ok": True}, 200, [("Set-Cookie", cookie)])
+
+    def _api_setup(self, body):
+        if not KMF_ONLY:
+            return self._send_json({"ok": False, "error": "not found"}, 404)
+        if os.path.exists(AUTH_PATH):
+            return self._send_json({"ok": False, "error": "管理员账号已初始化"}, 400)
+        if not isinstance(body, dict):
+            return self._send_json({"ok": False, "error": "请求体不是合法 JSON"}, 400)
+        username = str(body.get("username", "")).strip()
+        password = str(body.get("password", ""))
+        if not (3 <= len(username) <= 32):
+            return self._send_json({"ok": False, "error": "用户名长度需为 3 - 32 个字符"}, 400)
+        if len(password) < 8:
+            return self._send_json({"ok": False, "error": "密码至少 8 个字符"}, 400)
+        salt = secrets.token_hex(16)
+        digest = _hash_password(password, salt, PBKDF2_ITERATIONS)
+        _atomic_write_json(AUTH_PATH, {
+            "username": username,
+            "algorithm": "pbkdf2_sha256",
+            "iterations": PBKDF2_ITERATIONS,
+            "salt": salt,
+            "hash": digest,
+            "updatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        token = new_session()
+        cookie = "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d" % (SESSION_COOKIE, token, SESSION_TTL)
         return self._send_json({"ok": True}, 200, [("Set-Cookie", cookie)])
 
     # ---- GET APIs ----
 
     def _api_get(self, path, qs):
+        if KMF_ONLY and not (path.startswith("/api/kmf") or path == "/api/password"):
+            raise ValueError("KMF 平台仅提供密钥管理功能")
         if path == "/api/overview":
             return self._send_json(self._overview())
         if path == "/api/talkgroups":
@@ -1149,6 +1698,14 @@ class Handler(BaseHTTPRequestHandler):
             data = fetch_features()
             data["ok"] = True
             return self._send_json(data)
+        if path == "/api/config":
+            data = fetch_config()
+            data["ok"] = True
+            return self._send_json(data)
+        if path == "/api/kmf":
+            if (qs.get("refresh") or [""])[0] in ("1", "true", "yes"):
+                request_kmf("refresh", timeout=15)
+            return self._send_json(fetch_kmf_payload())
         if path == "/api/stats":
             stats = FNE.get("/stats")
             health = None
@@ -1223,6 +1780,8 @@ class Handler(BaseHTTPRequestHandler):
     # ---- POST APIs ----
 
     def _api_post(self, path, body):
+        if KMF_ONLY and not (path.startswith("/api/kmf") or path == "/api/password"):
+            raise ValueError("KMF 平台仅提供密钥管理功能")
         if path == "/api/talkgroups/save":
             tgtype = parse_tg_type(body)
             payload = parse_tg_payload(body)
@@ -1378,6 +1937,60 @@ class Handler(BaseHTTPRequestHandler):
                 wait_fne_ready()
             data = fetch_features()
             data.update({"ok": True, "changed": res.get("changed", []), "restarted": bool(res.get("restarted"))})
+            return self._send_json(data)
+        if path == "/api/config/save":
+            res = save_config(body.get("changes"))
+            if res.get("restarted"):
+                wait_fne_ready()
+            data = fetch_config()
+            data.update({"ok": True, "changed": res.get("changed", []), "restarted": bool(res.get("restarted"))})
+            return self._send_json(data)
+        if path == "/api/kmf/refresh":
+            res = request_kmf("refresh", timeout=15)
+            data = fetch_kmf_payload()
+            data.update({"ok": True, "changed": res.get("changed", []), "restarted": bool(res.get("restarted"))})
+            return self._send_json(data)
+        if path == "/api/kmf/config":
+            res = save_kmf_config(body.get("changes"))
+            if res.get("restarted"):
+                wait_fne_ready()
+            data = fetch_kmf_payload()
+            data.update({"ok": True, "changed": res.get("changed", []), "restarted": bool(res.get("restarted"))})
+            return self._send_json(data)
+        if path == "/api/kmf/reload":
+            FNE.get("/reload-crypto")
+            time.sleep(0.3)
+            res = request_kmf("refresh", timeout=15)
+            data = fetch_kmf_payload()
+            data.update({"ok": True, "changed": [], "restarted": False, "reloaded": True})
+            return self._send_json(data)
+        if path == "/api/kmf/keys":
+            res = save_kmf_key(body)
+            data = fetch_kmf_payload()
+            data.update({"ok": True, "saved": res.get("key"), "warning": res.get("warning")})
+            return self._send_json(data)
+        if path == "/api/kmf/keys/delete":
+            res = delete_kmf_key(body)
+            data = fetch_kmf_payload()
+            data.update({"ok": True, "deleted": res.get("deleted"), "warning": res.get("warning")})
+            return self._send_json(data)
+        if path == "/api/kmf/export":
+            payload = export_kmf_key(body)
+            return self._send_json({"ok": True, "container": payload})
+        if path == "/api/kmf/keyset":
+            res = set_kmf_keyset(body)
+            data = fetch_kmf_payload()
+            data.update({"ok": True, "keyset": res.get("keyset"), "warning": res.get("warning")})
+            return self._send_json(data)
+        if path == "/api/kmf/ridpolicy":
+            acl = set_rid_key_policy(body)
+            data = fetch_kmf_payload()
+            data.update({"ok": True, "rids": acl.get("rids", []), "warning": acl.get("warning")})
+            return self._send_json(data)
+        if path == "/api/kmf/rekey":
+            res = request_remote_rekey(body)
+            data = fetch_kmf_payload()
+            data.update({"ok": True, "rekey": res})
             return self._send_json(data)
         if path == "/api/acl/save":
             try:
@@ -1561,7 +2174,10 @@ def main():
     global CONFIG, FNE
     CONFIG = load_config()
     FNE = FneClient(CONFIG["fne"]["url"], CONFIG["fne"]["password"])
-    httpd = WebServer((CONFIG["listenHost"], int(CONFIG["listenPort"])), Handler)
+    if KMF_ONLY:
+        threading.Thread(target=kmf_history_worker, name="kmf-history", daemon=True).start()
+    listen_port = int(os.environ.get("DVM_WEB_PORT") or CONFIG["listenPort"])
+    httpd = WebServer((CONFIG["listenHost"], listen_port), Handler)
 
     def _stop(*_):
         SHUTDOWN.set()
@@ -1570,7 +2186,7 @@ def main():
     import signal
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    sys.stderr.write("DVM Web manager listening on http://%s:%s\n" % (CONFIG["listenHost"], CONFIG["listenPort"]))
+    sys.stderr.write("DVM Web manager listening on http://%s:%s\n" % (CONFIG["listenHost"], listen_port))
     try:
         httpd.serve_forever(poll_interval=0.5)
     finally:

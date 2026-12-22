@@ -1,0 +1,7 @@
+[Unit]
+Description=Apply DVM FNE feature switch request
+After=dvmfne.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dvm-features

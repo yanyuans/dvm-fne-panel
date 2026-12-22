@@ -30,8 +30,35 @@
   </form>
 </div>
 
+<div id="setup-overlay" class="login-overlay hidden">
+  <form id="setup-form" class="login-card" autocomplete="off">
+    <div class="login-logo">
+      <span class="logo-dot"></span>
+      <div>
+        <div class="login-title">DVM KMF 密钥管理平台</div>
+        <div class="login-sub">首次使用：创建管理员账号</div>
+      </div>
+    </div>
+    <label class="field">
+      <span>管理员用户名</span>
+      <input type="text" id="setup-user" value="admin" autocomplete="username" minlength="3" maxlength="32" required>
+    </label>
+    <label class="field">
+      <span>密码（至少 8 位）</span>
+      <input type="password" id="setup-pass" autocomplete="new-password" minlength="8" required>
+    </label>
+    <label class="field">
+      <span>确认密码</span>
+      <input type="password" id="setup-pass2" autocomplete="new-password" minlength="8" required>
+    </label>
+    <div id="setup-error" class="login-error"></div>
+    <button type="submit" class="btn btn-primary btn-block" id="setup-btn">创建账号并登录</button>
+  </form>
+</div>
+
 <div id="app" class="app hidden">
-  <aside class="sidebar">
+  <div class="sidebar-overlay" id="sidebar-overlay" aria-hidden="true"></div>
+  <aside class="sidebar" id="sidebar">
     <div class="brand">
       <span class="logo-dot"></span>
       <div>
@@ -65,13 +92,43 @@
       </a>
       <a href="#/features" data-page="features" class="nav-item">
         <svg viewBox="0 0 24 24"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>
-        <span>功能配置</span>
+        <span>核心网配置</span>
+      </a>
+      <a href="#/kmf" data-page="kmf" class="nav-item">
+        <svg viewBox="0 0 24 24"><path d="M12.65 10A5.99 5.99 0 0 0 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6a5.99 5.99 0 0 0 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>
+        <span>KMF / OTAR</span>
       </a>
       <a href="#/logs" data-page="logs" class="nav-item">
         <svg viewBox="0 0 24 24"><path d="M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm2 4v2h12V8H6zm0 4v2h12v-2H6zm0 4v2h8v-2H6z"/></svg>
         <span>实时日志</span>
       </a>
     </nav>
+    <!-- KMF 功能导航：密钥槽 / 远程下发 / Keyset / 配置 / 记录（选项卡，切换 #page-kmf 内面板） -->
+    <div class="nav-section" id="kmf-nav" role="navigation" aria-label="KMF 功能">
+      <div class="nav-section-title">KMF 功能</div>
+      <div class="kmf-nav-tabs" id="kmf-tabs">
+        <button type="button" class="subtab active" data-kmf-tab="keys" title="密钥槽">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.65 10A5.99 5.99 0 0 0 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6a5.99 5.99 0 0 0 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>
+          <span>密钥槽</span>
+        </button>
+        <button type="button" class="subtab" data-kmf-tab="deliver" title="远程下发">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg>
+          <span>远程下发</span>
+        </button>
+        <button type="button" class="subtab" data-kmf-tab="keyset" title="Keyset">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11.99 18.54l-7.37-5.73L3 14.07l9 7 9-7-1.63-1.27-7.38 5.74zM12 16l7.36-5.73L21 9l-9-7-9 7 1.63 1.27L12 16z"/></svg>
+          <span>Keyset</span>
+        </button>
+        <button type="button" class="subtab" data-kmf-tab="config" title="KMF 配置">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>
+          <span>KMF 配置</span>
+        </button>
+        <button type="button" class="subtab" data-kmf-tab="records" title="记录与日志">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm2 4v2h12V8H6zm0 4v2h12v-2H6zm0 4v2h8v-2H6z"/></svg>
+          <span>记录与日志</span>
+        </button>
+      </div>
+    </div>
     <div class="sidebar-foot">
       <div class="svc-list" id="sidebar-services"></div>
       <button class="btn btn-ghost btn-block" id="pwd-btn">修改密码</button>
@@ -81,9 +138,14 @@
 
   <main class="main">
     <header class="topbar">
-      <div>
-        <h1 id="page-title" class="page-title">概览</h1>
-        <div id="page-sub" class="page-sub"></div>
+      <div class="topbar-left">
+        <button type="button" class="mobile-nav-btn" id="mobile-nav-btn" aria-label="打开菜单" aria-controls="sidebar" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v2H3V6zm0 5h18v2H3v-2zm0 5h18v2H3v-2z"/></svg>
+        </button>
+        <div>
+          <h1 id="page-title" class="page-title">概览</h1>
+          <div id="page-sub" class="page-sub"></div>
+        </div>
       </div>
       <div class="topbar-right">
         <span class="pill" id="fne-pill"><span class="dot"></span><span id="fne-pill-text">连接中…</span></span>
@@ -244,20 +306,156 @@
 
     <!-- 功能配置 -->
     <section class="page hidden" id="page-features">
-      <div class="card">
+      <div class="card cfg-head-card">
         <div class="card-head">
-          <h2>FNE 协议模式与功能开关</h2>
-          <span class="hint" id="features-updated"></span>
+          <h2>FNE 配置文件（/etc/dvm/fne.yml）</h2>
+          <span class="hint" id="cfg-updated"></span>
         </div>
         <div class="toolbar features-toolbar">
-          <span class="hint" id="features-dirty-hint">读取中…</span>
+          <span class="hint" id="cfg-dirty-hint">读取中…</span>
           <div class="toolbar-right">
-            <button class="btn" id="features-reset-btn" disabled>放弃更改</button>
-            <button class="btn btn-primary" id="features-save-btn" disabled>保存并应用（重启 FNE）</button>
+            <button class="btn" id="cfg-refresh-btn">刷新配置</button>
+            <button class="btn" id="cfg-reset-btn" disabled>放弃更改</button>
+            <button class="btn btn-primary" id="cfg-save-btn" disabled>保存并应用（重启 FNE）</button>
           </div>
         </div>
-        <div id="features-grid" class="features-grid"></div>
-        <div class="table-note">开关直接修改 /etc/dvm/fne.yml 中对应配置项并重启 dvmfne（约 1–2 秒，级联基站会自动重连）。修改是批量保存的：调整后点击“保存并应用”统一生效。ACL 严格模式（rejectUnknownRID）请在 RID ACL 页面配置。</div>
+        <div class="cfg-note">按 fne.yml 的配置分类显示全部选项。密码、预共享密钥、Token 等敏感项不回显原值，输入新值才会覆盖，留空表示保持不变。保存后写入 /etc/dvm/fne.yml 并重启 dvmfne（约 1–2 秒，基站会自动重连）。修改监听端口、REST 端口或密码前请确认影响。</div>
+      </div>
+      <div class="subtabs" id="cfg-tabs"></div>
+      <div id="cfg-panels" class="cfg-panels"></div>
+    </section>
+
+    <!-- KMF / OTAR（功能选项卡已移至左侧边栏 #kmf-nav） -->
+    <section class="page hidden" id="page-kmf">
+      <div class="kpis kpis-sm" id="kmf-kpis"></div>
+      <div class="subpage hidden" data-kmf-tab="config">
+      <div class="card">
+        <div class="card-head">
+          <h2>KMF / OTAR 配置</h2>
+          <span class="hint" id="kmf-updated"></span>
+        </div>
+        <div class="toolbar features-toolbar">
+          <span class="hint" id="kmf-dirty-hint">读取中…</span>
+          <div class="toolbar-right">
+            <button class="btn" id="kmf-refresh-btn">刷新状态</button>
+            <button class="btn" id="kmf-reset-btn" disabled>放弃更改</button>
+            <button class="btn btn-primary" id="kmf-save-btn" disabled>保存并应用（重启 FNE）</button>
+          </div>
+        </div>
+        <div id="kmf-config-grid" class="kmf-config-grid"></div>
+        <div class="table-note">这里只修改 /etc/dvm/fne.yml 中 KMF（master.kmf）与加密容器（master.crypto_container）的安全配置项；密钥内容、容器密码与预共享密钥不会在页面中显示或修改。保存时自动备份 fne.yml 并重启 dvmfne（约 1–2 秒）。密钥容器文件更新后可在下方点击“重新加载密钥容器”热加载，无需重启 FNE。</div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>密钥容器状态</h2>
+            <div class="toolbar-right">
+              <button class="btn btn-sm" id="kmf-reload-btn">重新加载密钥容器</button>
+            </div>
+          </div>
+          <div id="kmf-container-info" class="kmf-info"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>OTAR 使用提示</h2>
+            <a href="#/acl" class="link">RID ACL 策略 →</a>
+          </div>
+          <div class="kmf-tips" id="kmf-tips"></div>
+        </div>
+      </div>
+      </div>
+      <div class="subpage" data-kmf-tab="keys">
+      <div class="card">
+        <div class="card-head">
+          <h2>密钥槽管理</h2>
+          <div class="toolbar-right">
+            <span class="hint" id="kmf-keys-updated"></span>
+            <button class="btn btn-sm" id="kmf-export-all">导出全部（1.0 容器）</button>
+            <button class="btn btn-sm" id="kmf-key-add-tek">新增 TEK</button>
+            <button class="btn btn-sm" id="kmf-key-add-ukek">新增 UKEK</button>
+            <button class="btn btn-sm" id="kmf-key-add-lla">新增 LLA</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr><th>类型</th><th>名称</th><th>RSI</th><th>Keyset</th><th>SLN</th><th>算法</th><th>KID</th><th>密钥</th><th>操作</th></tr>
+            </thead>
+            <tbody id="kmf-keys-tbody"></tbody>
+          </table>
+        </div>
+        <div class="table-note">TEK 是下发给电台的语音密钥；UKEK 用于加密 Warm Start / Rekey 流程中的临时密钥，电台侧必须预置与 FNE 一致的 UKEK。密钥值默认隐藏；下载或编辑密钥需要二次确认。修改后会重新加密 <span class="mono">key_container.ekc</span> 并热加载 FNE，不会重启 FNE。</div>
+      </div>
+      </div>
+      <div class="subpage hidden" data-kmf-tab="deliver">
+      <div class="card">
+        <div class="card-head">
+          <h2>RID 密钥策略与远程下发</h2>
+          <span class="hint" id="kmf-rid-updated"></span>
+        </div>
+        <div class="toolbar kmf-rid-toolbar">
+          <label class="field inline"><span>目标 RID</span><select id="kmf-rid-select" class="input select"></select></label>
+          <button class="btn btn-sm" id="kmf-rid-policy-refresh">刷新 RID</button>
+          <button class="btn btn-sm btn-primary" id="kmf-rekey-btn">远程下发密钥（OTAR）</button>
+        </div>
+        <div id="kmf-rid-info" class="kmf-info"></div>
+        <div class="kmf-kid-head">允许下发的 TEK（allowedKIds）</div>
+        <div id="kmf-rid-kids" class="kmf-kid-grid"></div>
+        <div class="toolbar">
+          <button class="btn btn-sm" id="kmf-rid-save-kids">保存允许的 KID</button>
+          <button class="btn btn-sm" id="kmf-rid-single-kid">仅使用选中的 KID</button>
+        </div>
+        <div class="table-note">“允许的 KID”决定下一次 OTAR 下发哪些 TEK；只勾选一个 KID 并点击“仅使用选中的 KID”，即可把该密钥设为该电台当前使用的密钥。远程下发会先寻呼空闲电台建立数据通道，再发起 Warm Start / Rekey。</div>
+      </div>
+      </div>
+      <div class="subpage hidden" data-kmf-tab="keyset">
+      <div class="card">
+        <div class="card-head">
+          <h2>当前使用的 Keyset</h2>
+          <span class="hint" id="kmf-keysets-updated"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>RSI</th><th>当前 Keyset</th><th>下次下发 Keyset</th></tr></thead>
+            <tbody id="kmf-keysets-tbody"></tbody>
+          </table>
+        </div>
+        <div class="toolbar kmf-keyset-toolbar">
+          <label class="field inline"><span>RSI</span><input type="number" id="kmf-keyset-rsi" min="1" max="16777215" placeholder="例如 1000001"></label>
+          <label class="field inline"><span>Keyset</span><select id="kmf-keyset-value" class="input select">
+            <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option>
+            <option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option>
+            <option value="9">9</option><option value="10">10</option><option value="11">11</option><option value="12">12</option>
+            <option value="13">13</option><option value="14">14</option><option value="15">15</option>
+          </select></label>
+          <button class="btn btn-sm btn-primary" id="kmf-keyset-save">设置当前 Keyset</button>
+        </div>
+        <div class="table-note">FNE 下一次 OTAR 会把密钥写入另一个 Keyset，Changeover 完成后电台切换到该 Keyset。</div>
+      </div>
+      </div>
+      <div class="subpage hidden" data-kmf-tab="records">
+      <div class="card">
+        <div class="card-head">
+          <h2>最近 OTAR / KMM 操作</h2>
+          <span class="hint" id="kmf-ops-updated"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr><th>操作 ID</th><th>操作</th><th>目标 RID</th><th>状态</th><th>Peer</th><th>请求值</th><th>结果值</th><th>开始时间</th><th>完成时间</th></tr>
+            </thead>
+            <tbody id="kmf-ops-tbody"></tbody>
+          </table>
+        </div>
+        <div class="table-note">来自 FNE /rid/operation/last/64，并由 Web 端落盘保存（/var/lib/dvm-web/kmf-operations.json，最多 200 条）。FNE 内存通常只保留约 5 分钟的操作记录且重启会清空，Web 端历史不受影响。</div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>OTAR / KMM 日志摘要</h2>
+          <a href="#/logs" class="link">实时日志 →</a>
+        </div>
+        <div class="log-mini kmf-log" id="kmf-log"></div>
+      </div>
       </div>
     </section>
 
@@ -438,6 +636,48 @@
   </div>
 </div>
 
+<!-- 密钥编辑弹窗 -->
+<div id="key-modal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="key-modal-title">新增 TEK</h3>
+      <button class="icon-btn" id="key-modal-close" aria-label="关闭">✕</button>
+    </div>
+    <form id="key-form" class="modal-body" autocomplete="off">
+      <div class="form-row">
+        <label class="field"><span>类型</span><select id="k-type" class="input select" disabled>
+          <option value="tek">TEK（语音密钥）</option>
+          <option value="ukek">UKEK（OTAR 密钥加密密钥）</option>
+          <option value="lla">LLA（认证密钥）</option>
+        </select></label>
+        <label class="field"><span>名称 *</span><input type="text" id="k-name" maxlength="64" required placeholder="例如：OTAR TEK KID 0003"></label>
+      </div>
+      <div class="form-row">
+        <label class="field"><span>Keyset ID *（1 - 15）</span><input type="number" id="k-keyset" min="1" max="15" value="1" required></label>
+        <label class="field"><span>SLN *（0 - 4095）</span><input type="number" id="k-sln" min="0" max="4095" value="1" required></label>
+        <label class="field"><span>算法 ID</span><input type="number" id="k-alg" min="0" max="255" value="132" required></label>
+        <label class="field"><span>Key ID *（0 - 65535）</span><input type="number" id="k-kid" min="0" max="65535" value="1" required></label>
+      </div>
+      <div class="form-row" id="k-rsi-row">
+        <label class="field"><span>RSI *（1 - 16777215）</span><input type="number" id="k-rsi" min="1" max="16777215" placeholder="电台 RSI，例如 1000001"></label>
+      </div>
+      <label class="field"><span>密钥值（十六进制，AES-256 为 64 个字符）</span>
+        <div class="key-input-row">
+          <input type="password" id="k-key" class="input mono" spellcheck="false" autocomplete="new-password" placeholder="编辑时留空表示保持现有密钥">
+          <button type="button" class="btn btn-sm" id="k-key-random">随机生成</button>
+          <button type="button" class="btn btn-sm" id="k-key-toggle">显示</button>
+        </div>
+      </label>
+      <div class="hint" id="k-key-hint">新增密钥时必须填写；编辑时留空表示保持原值。密钥只写入加密容器，不会写入日志或状态文件。</div>
+      <div id="key-form-error" class="form-error"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="key-modal-cancel">取消</button>
+        <button type="submit" class="btn btn-primary" id="key-save-btn">保存密钥</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <!-- 修改密码弹窗 -->
 <div id="pwd-modal" class="modal hidden">
   <div class="modal-card modal-sm">
@@ -485,5 +725,31 @@
 <div id="toasts" class="toasts"></div>
 
 <script src="/static/app.js"></script>
+<script>
+(function () {
+  var btn = document.getElementById('mobile-nav-btn');
+  var overlay = document.getElementById('sidebar-overlay');
+  if (!btn || !overlay) return;
+  function setOpen(open) {
+    document.body.classList.toggle('nav-open', open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    overlay.setAttribute('aria-hidden', open ? 'false' : 'true');
+  }
+  btn.addEventListener('click', function () {
+    setOpen(!document.body.classList.contains('nav-open'));
+  });
+  overlay.addEventListener('click', function () { setOpen(false); });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') setOpen(false);
+  });
+  document.addEventListener('click', function (e) {
+    if (!document.body.classList.contains('nav-open')) return;
+    if (e.target.closest('.nav-item, .subtab')) setOpen(false);
+  });
+  window.addEventListener('resize', function () {
+    if (window.innerWidth > 760) setOpen(false);
+  });
+})();
+</script>
 </body>
 </html>

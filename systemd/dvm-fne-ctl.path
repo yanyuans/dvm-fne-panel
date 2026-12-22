@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch DVM FNE service control request
+
+[Path]
+PathChanged=/var/lib/dvm-web/fne-request.json
+Unit=dvm-fne-ctl.service
+
+[Install]
+WantedBy=multi-user.target

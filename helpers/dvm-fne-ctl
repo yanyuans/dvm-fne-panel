@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""由 systemd path 单元触发（root）：处理 dvm-web 写下的 dvmfne.service 启停/重启请求。"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+STATE_DIR = "/var/lib/dvm-web"
+REQ = os.path.join(STATE_DIR, "fne-request.json")
+RES = os.path.join(STATE_DIR, "fne-result.json")
+ACTIONS = ("start", "stop", "restart")
+
+
+def write_json(path, obj):
+    directory = os.path.dirname(path)
+    st = os.stat(directory)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".fne.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, path)
+
+
+def main():
+    try:
+        with open(REQ, "r", encoding="utf-8") as f:
+            req = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except Exception as e:  # noqa: BLE001
+        write_json(RES, {"ok": False, "error": "invalid request: %s" % e})
+        try:
+            os.unlink(REQ)
+        except OSError:
+            pass
+        return 0
+
+    nonce = req.get("nonce", "")
+    action = req.get("action")
+    if action not in ACTIONS or not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{8,64}", nonce):
+        write_json(RES, {"ok": False, "nonce": nonce if isinstance(nonce, str) else "", "error": "invalid request fields"})
+        try:
+            os.unlink(REQ)
+        except OSError:
+            pass
+        return 0
+
+    try:
+        r = subprocess.run(["systemctl", action, "dvmfne.service"], capture_output=True, text=True, timeout=25)
+        ok = r.returncode == 0
+        err = None if ok else (r.stderr or r.stdout or ("rc=%d" % r.returncode)).strip()
+        write_json(RES, {"ok": ok, "action": action, "nonce": nonce, "error": err})
+    except Exception as e:  # noqa: BLE001
+        write_json(RES, {"ok": False, "action": action, "nonce": nonce, "error": str(e)})
+    finally:
+        try:
+            os.unlink(REQ)
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

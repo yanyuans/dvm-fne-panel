@@ -319,6 +319,35 @@ textarea.input { resize: vertical; font-family: var(--mono); font-size: 12.5px; 
 .feature-desc { font-size: 12px; color: var(--text-secondary); line-height: 1.45; }
 .feature-key { font-size: 11px; color: var(--text-muted); font-family: var(--mono); }
 
+/* ---------- KMF / OTAR ---------- */
+.kmf-config-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; padding: 0 16px 16px; align-items: start; }
+.kmf-int-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px 14px; }
+.kmf-int-grid .field > input { font-family: var(--mono); }
+.kmf-int-grid .field > input.invalid { border-color: var(--critical); }
+.kmf-int-note { padding: 0 14px 12px; font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+.kmf-info { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px 16px; padding: 14px 16px; }
+.kmf-info-item .k { font-size: 12px; color: var(--text-secondary); }
+.kmf-info-item .v { font-size: 13.5px; font-weight: 600; margin-top: 2px; overflow-wrap: anywhere; }
+.kmf-info-item .v.mono { font-family: var(--mono); font-size: 12.5px; font-weight: 500; }
+.kmf-tips { padding: 12px 16px 14px; font-size: 12.5px; color: var(--text-secondary); line-height: 1.65; }
+.kmf-tips ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+.kmf-tips strong { color: var(--text-primary); font-weight: 600; }
+.kmf-log { height: 260px; justify-content: flex-start; overflow: auto; }
+/* 提高优先级，覆盖后面 .log-mini .ln 的单行省略号（否则 KMM 长日志被截断） */
+.log-mini.kmf-log .ln { white-space: pre-wrap; word-break: break-word; overflow: visible; text-overflow: clip; }
+.kmf-secret { letter-spacing: 2px; color: var(--text-secondary); }
+.kmf-key-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.kmf-rid-toolbar, .kmf-keyset-toolbar { padding: 0 16px 12px; }
+.field.inline { flex: 0 1 260px; flex-direction: row; align-items: center; gap: 8px; }
+.field.inline > span { white-space: nowrap; }
+.field.inline > input, .field.inline > select { flex: 1; min-width: 120px; }
+.kmf-kid-head { padding: 0 16px 8px; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.kmf-kid-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px 16px; padding: 0 16px 12px; }
+.kmf-kid-grid .check { font-size: 12.5px; }
+.key-input-row { display: flex; gap: 8px; align-items: center; }
+.key-input-row > input { flex: 1; }
+.badge.keep { color: #fdd172; border-color: rgba(251, 179, 21, 0.4); background: rgba(251, 179, 21, 0.10); }
+
 /* ---------- 网格 ---------- */
 .grid-2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; align-items: start; }
 
@@ -426,7 +455,186 @@ textarea.input { resize: vertical; font-family: var(--mono); font-size: 12.5px; 
   .brand { padding: 0 6px 14px; justify-content: center; }
   .nav-item { justify-content: center; padding: 10px 6px; }
   .nav-badge { display: none; }
+  .nav-section-title, .kmf-nav-tabs .subtab span { display: none; }
+  .kmf-nav-tabs .subtab { justify-content: center; padding: 10px 6px; }
+  .nav-section { border-top-color: transparent; padding-top: 6px; }
   .page { padding: 16px 14px 30px; }
   .topbar { padding: 14px 16px 12px; }
   .clock { display: none; }
+}
+
+/* ---------- KMF 独立平台 ---------- */
+body.kmf-only .nav-item:not([data-page="kmf"]) { display: none; }
+body.kmf-only .brand-sub { color: var(--accent); }
+body:not(.kmf-only) .nav-item[data-page="kmf"] { display: none; }
+body.kmf-only #page-kmf .card-head a.link { display: none; }
+
+/* ---------- 子标签页 / 全量配置 ---------- */
+.subtabs { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 14px; }
+.subtab {
+  appearance: none; background: var(--surface-1); color: var(--text-secondary);
+  border: 1px solid var(--border); border-radius: 999px; padding: 7px 15px;
+  font: inherit; font-size: 13px; cursor: pointer;
+}
+.subtab:hover { color: var(--text-primary); border-color: var(--border-strong); }
+.subtab.active { background: var(--accent-soft); color: #8fc0f8; border-color: rgba(51, 140, 237, 0.55); font-weight: 600; }
+.subpage.hidden { display: none !important; }
+.cfg-panels { display: flex; flex-direction: column; gap: 14px; }
+.cfg-group { border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); overflow: hidden; }
+.cfg-group-head { padding: 10px 14px; font-size: 13px; font-weight: 650; border-bottom: 1px solid var(--border); color: var(--text-primary); }
+.cfg-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); }
+.cfg-item { padding: 11px 14px; border-bottom: 1px solid var(--grid); border-right: 1px solid var(--grid); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.cfg-item.dirty { background: rgba(51, 140, 237, 0.07); }
+.cfg-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cfg-item-key { font-family: var(--mono); font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.cfg-item-desc { font-size: 12px; color: var(--text-muted); line-height: 1.45; }
+.cfg-item-input { display: flex; align-items: center; gap: 8px; }
+.cfg-item-input .input { width: 100%; min-width: 0; }
+.cfg-sens { flex: none; font-size: 11px; color: var(--warning); border: 1px solid rgba(251, 179, 21, 0.35); border-radius: 999px; padding: 1px 7px; }
+.cfg-note { padding: 0 16px 14px; font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+.cfg-head-card .card-head { border-bottom: none; }
+
+/* ---------- KMF 左侧功能导航（选项卡） ---------- */
+/* 选项卡容器已移至左侧边栏（#kmf-nav），主区域只显示当前面板。 */
+.nav-section {
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  padding-top: 10px;
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.nav-section-title {
+  padding: 2px 10px 7px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.kmf-nav-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.kmf-nav-tabs .subtab {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  text-align: left;
+  font: inherit;
+  font-size: 14px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+.kmf-nav-tabs .subtab svg { width: 18px; height: 18px; flex: none; fill: currentColor; opacity: 0.9; }
+.kmf-nav-tabs .subtab:hover { background: var(--surface-2); color: var(--text-primary); }
+.kmf-nav-tabs .subtab.active {
+  background: var(--accent-soft);
+  color: #8fc0f8;
+  font-weight: 600;
+}
+.kmf-nav-tabs .subtab.active svg { color: var(--accent); }
+
+/* KMF 独立平台（8090）：左侧边栏直接展示功能选项卡（顶层仅一个 KMF 页面，隐藏冗余入口） */
+body.kmf-only #nav { display: none; }
+body.kmf-only #kmf-nav { display: flex; flex: 1 1 auto; border-top: none; margin-top: 0; padding-top: 2px; }
+/* 主管理台默认隐藏 KMF 功能导航；通过 #/kmf 直接进入时再显示 */
+body:not(.kmf-only) #kmf-nav { display: none; }
+body:not(.kmf-only):has(#page-kmf:not(.hidden)) #kmf-nav { display: flex; }
+
+/* KMF 子面板作为主区域纵向排列（隐藏逻辑仍由 .subpage.hidden 控制） */
+.subpage { display: flex; flex-direction: column; gap: 16px; }
+
+/* ---------- 手机端 ---------- */
+.topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.mobile-nav-btn {
+  display: none;
+  appearance: none; cursor: pointer;
+  width: 38px; height: 38px; padding: 0; flex: none;
+  align-items: center; justify-content: center;
+  color: var(--text-primary); background: var(--surface-2);
+  border: 1px solid var(--border-strong); border-radius: 8px;
+}
+.mobile-nav-btn:hover { background: var(--surface-3); }
+.mobile-nav-btn svg { width: 20px; height: 20px; fill: currentColor; }
+.sidebar-overlay {
+  display: none; position: fixed; inset: 0; z-index: 70;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+@media (max-width: 760px) {
+  .mobile-nav-btn { display: inline-flex; }
+  .sidebar {
+    position: fixed; top: 0; bottom: 0; left: 0;
+    height: 100vh; height: 100dvh;
+    width: min(78vw, 280px); max-width: 280px;
+    padding: 18px 12px calc(16px + env(safe-area-inset-bottom));
+    overflow-y: auto;
+    z-index: 80;
+    transform: translateX(-102%);
+    transition: transform 0.2s ease;
+    box-shadow: 18px 0 40px rgba(0, 0, 0, 0.45);
+  }
+  body.nav-open .sidebar { transform: none; }
+  body.nav-open .sidebar-overlay { display: block; }
+  body.nav-open { overflow: hidden; }
+
+  /* 抽屉里恢复完整文字导航 */
+  .brand { padding: 2px 8px 16px; justify-content: flex-start; }
+  .brand > div, .sidebar-foot .svc-list { display: block; }
+  .nav-item span { display: inline; }
+  .sidebar-foot .svc-list { display: flex; }
+  #logout-btn, #pwd-btn { display: block; }
+  .nav-item { justify-content: flex-start; padding: 10px; }
+  .nav-badge { display: inline-flex; }
+  .nav-section-title { display: block; }
+  .kmf-nav-tabs .subtab { justify-content: flex-start; padding: 10px; }
+  .kmf-nav-tabs .subtab span { display: inline; }
+
+  .topbar { padding: 12px 14px 10px; gap: 10px; }
+  .topbar-left { flex: 1; }
+  .page-title { font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .page-sub { font-size: 11.5px; }
+  .page { padding: 12px 12px 28px; gap: 12px; }
+
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .kpi { padding: 12px 12px 11px; }
+  .kpi-value { font-size: 22px; }
+  .kpi-value.sm { font-size: 16px; }
+
+  .card-head { padding: 11px 12px 9px; gap: 8px; flex-wrap: wrap; }
+  .card-head h2 { font-size: 14px; }
+  .card-head > .toolbar-right { width: 100%; justify-content: flex-start; }
+  .table th { padding: 8px 10px; }
+  .table td { padding: 9px 10px; }
+  .table-wrap { -webkit-overflow-scrolling: touch; }
+
+  .toolbar { gap: 8px; }
+  .toolbar .input[type="search"] { width: 100%; }
+  .toolbar-right { margin-left: 0; width: 100%; justify-content: flex-start; }
+  .grid-2, .kmf-config-grid, .features-grid { grid-template-columns: 1fr; }
+  .kmf-int-grid { grid-template-columns: 1fr; }
+  .kmf-info { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .field.inline { flex: 1 1 100%; }
+  .kmf-log { height: 220px; }
+  .log-mini { height: 200px; }
+
+  .modal { padding: 10px 10px 16px; }
+  .modal-card { max-width: 100%; }
+  .modal-body { padding: 14px 14px 16px; }
+  .toasts { left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); max-width: none; }
+  .login-overlay { padding: 14px; }
+  .login-card { padding: 24px 20px 22px; }
 }

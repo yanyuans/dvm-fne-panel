@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch DVM FNE full configuration request
+
+[Path]
+PathChanged=/var/lib/dvm-web/config-request.json
+PathChanged=/etc/dvm/fne.yml
+Unit=dvm-config.service
+
+[Install]
+WantedBy=multi-user.target

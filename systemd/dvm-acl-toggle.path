@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch DVM ACL strict-mode toggle request
+
+[Path]
+PathChanged=/var/lib/dvm-web/acl-request.json
+Unit=dvm-acl-toggle.service
+
+[Install]
+WantedBy=multi-user.target

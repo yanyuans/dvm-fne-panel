@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply DVM FNE full configuration request
+After=dvmfne.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dvm-config
+
+[Install]
+WantedBy=multi-user.target

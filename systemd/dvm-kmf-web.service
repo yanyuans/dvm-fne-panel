@@ -1,0 +1,26 @@
+[Unit]
+Description=DVM KMF Web Manager
+Documentation=file:///opt/dvm-web/app.py
+After=network-online.target dvmfne.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dvmweb
+Group=dvmweb
+WorkingDirectory=/opt/dvm-web
+ExecStart=/usr/bin/python3 -u /opt/dvm-web/app.py
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+Environment=DVM_WEB_MODE=kmf
+Environment=DVM_WEB_PORT=8090
+Environment=DVM_WEB_CONFIG=/etc/dvm-web/config.json
+Environment=DVM_WEB_STATE=/var/lib/dvm-web
+Environment=DVM_WEB_AUTH=/var/lib/dvm-kmf/auth.json
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

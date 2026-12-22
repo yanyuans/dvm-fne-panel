@@ -1,0 +1,6 @@
+[Unit]
+Description=Apply DVM FNE service control request (start/stop/restart)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dvm-fne-ctl

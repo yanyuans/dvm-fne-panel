@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+"""由 systemd path 单元触发（root）：读取并修改 /etc/dvm/fne.yml 的全部标量配置项。
+
+状态文件只包含非敏感配置值；password / presharedKey / token 等敏感项只报告
+"已设置"，不返回原值。
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+STATE_DIR = os.environ.get("DVM_CONFIG_STATE_DIR") or "/var/lib/dvm-web"
+REQ = os.path.join(STATE_DIR, "config-request.json")
+RES = os.path.join(STATE_DIR, "config-result.json")
+STATE = os.path.join(STATE_DIR, "config-state.json")
+FNE_YML = os.environ.get("DVM_CONFIG_FNE_YML") or "/etc/dvm/fne.yml"
+FNE_SERVICE = "dvmfne.service"
+
+SENS_RE = re.compile(r"(pass(word)?|presharedkey|token|secret|credential)", re.I)
+KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+):(?:\s*(.*))?$")
+
+SECTION_LABELS = {
+    "root": "基础设置",
+    "log": "日志 (log)",
+    "master": "主控 (master)",
+    "peers": "上游 Peers",
+    "system": "系统 (system)",
+    "vtun": "数据包隧道 (vtun)",
+}
+SECTION_ORDER = ["root", "log", "master", "system", "vtun", "peers"]
+
+GROUP_LABELS = {
+    "root": "基础设置",
+    "log": "日志",
+    "master": "主控",
+    "master.ha": "高可用 (HA)",
+    "master.jitterBuffer": "自适应抖动缓冲",
+    "master.patchStatus": "Patch 状态注册表",
+    "master.packetData": "数据包数据",
+    "master.packetData.ipPool": "数据包 IP 池",
+    "master.kmf": "KMF / OTAR",
+    "master.privateCallRouting": "个呼路由",
+    "master.metrics": "指标记录",
+    "master.metrics.influx": "InfluxDB",
+    "master.metrics.sqlite": "SQLite",
+    "master.crypto_container": "加密容器",
+    "master.talkgroup_rules": "通话组规则文件",
+    "master.adj_site_map": "相邻站点映射",
+    "system": "系统",
+    "system.radio_id": "RID ACL 文件",
+    "system.radio_alias": "电台别名文件",
+    "system.peer_acl": "Peer 白名单",
+    "vtun": "数据包隧道",
+    "vtun.queue": "隧道队列",
+    "vtun.qdisc": "队列调度 (qdisc)",
+    "peers": "上游 Peers",
+}
+
+FIELD_LIMITS = {
+    "log.displayLevel": (0, 5),
+    "log.fileLevel": (0, 5),
+    "master.peerId": (1, 999999999),
+    "master.port": (1, 65535),
+    "master.workers": (4, 128),
+    "master.connectionLimit": (1, 250),
+    "master.parrotDelay": (0, 600000),
+    "master.parrotOverrideSrcId": (0, 16777215),
+    "master.callCollisionTimeout": (0, 3600),
+    "master.subscriberOpRetention": (0, 1440),
+    "master.subscriberOpStatusRetention": (0, 1440),
+    "master.patchStatus.defaultTtlSeconds": (1, 86400),
+    "master.patchStatus.minTtlSeconds": (1, 86400),
+    "master.patchStatus.maxTtlSeconds": (1, 86400),
+    "master.kmf.otarPort": (1, 65535),
+    "master.kmf.rsi": (1, 16777215),
+    "master.privateCallRouting.routeLifetime": (1, 86400),
+    "master.privateCallRouting.queryTimeout": (1, 60000),
+    "master.metrics.influx.serverPort": (1, 65535),
+    "master.metrics.sqlite.pruneAfterDays": (1, 3650),
+    "master.metrics.sqlite.pruneIntervalMinutes": (1, 1440),
+    "master.crypto_container.time": (1, 86400),
+    "master.talkgroup_rules.time": (0, 86400),
+    "master.adj_site_map.time": (0, 86400),
+    "system.pingTime": (0, 59),
+    "system.maxMissedPings": (0, 255),
+    "system.aclRuleUpdateTime": (0, 1440),
+    "system.restPort": (1, 65535),
+    "system.radio_id.time": (0, 86400),
+    "system.radio_alias.time": (0, 86400),
+    "system.peer_acl.time": (0, 86400),
+    "vtun.queue.maxFrames": (1, 1048576),
+    "vtun.queue.maxBytes": (1, 1073741824),
+}
+
+ENUM_OPTIONS = {
+    "master.privateCallRouting.unknownDestination": ["reject", "flood"],
+    "vtun.digitalMode": ["p25", "dmr"],
+}
+
+FIELD_DESCRIPTIONS = {
+    "daemon": "是否以后台守护进程方式运行 FNE。",
+    "iAgreeNotToBeStupid": "使用协议确认项，必须为 true 才能启动；确认仅用于个人业余无线电、非商业用途。",
+
+    "log.displayLevel": "前台控制台日志级别：0 关闭、1 Debug、2 Info、3 Warning、4 Error、5 Fatal。",
+    "log.fileLevel": "写入日志文件的级别，Web 实时日志读取此级别。",
+    "log.filePath": "日志文件输出目录，默认 /var/log/dvm。",
+    "log.useSyslog": "true 时把日志发送到 syslog，false 写入文件。",
+    "log.fileRoot": "日志文件名前缀，生成 <前缀>-YYYY-MM-DD.log。",
+
+    "master.peerId": "本 FNE 在全网唯一的 Peer ID（1-999999999），基站和级联 FNE 用它识别本核心网。",
+    "master.address": "业务端口监听地址，0.0.0.0 表示监听所有网卡。",
+    "master.port": "业务 UDP 端口，元数据自动使用 port+1（当前 62032）。",
+    "master.password": "下游基站/Peer 接入本 FNE 时使用的密码，需与基站配置一致。",
+    "master.verbose": "输出详细的连接与流量转发日志。",
+    "master.packetDump": "转储每个数据包的内容（调试用，日志量很大）。",
+    "master.debug": "输出 Debug 级详细日志。",
+    "master.allowDMRTraffic": "允许 DMR 流量通过核心网转发。",
+    "master.allowP25Traffic": "允许 P25 Phase 1 流量通过核心网转发。",
+    "master.allowP25P2Traffic": "允许 P25 Phase 2 流量通过核心网转发（需同时开启 P25）。",
+    "master.allowNXDNTraffic": "允许 NXDN 流量通过核心网转发。",
+    "master.allowAnalogTraffic": "允许模拟（Analog）流量通过核心网转发。",
+    "master.workers": "并发处理数据包的 worker 线程数（4-128）。",
+    "master.encrypted": "是否加密本 FNE 与 Peer 之间的业务网络连接。",
+    "master.presharedKey": "encrypted 为 true 时使用的 AES-256 预共享密钥（64 个十六进制字符）。",
+    "master.reportPeerPing": "在日志中记录 Peer ping 结果。",
+    "master.logDenials": "记录因通话组规则或 ACL 被拒绝的流量，便于排查。",
+    "master.logUpstreamCallStartEnd": "记录上游 Peer 的呼叫开始/结束事件。",
+    "master.connectionLimit": "允许同时连接的 Peer 上限（硬上限 250）。",
+    "master.enableSpanningTree": "启用 Peer 生成树防环，单机部署也建议保持开启。",
+    "master.logSpanningTreeChanges": "记录生成树拓扑变化。",
+    "master.spanningTreeFastReconnect": "生成树快速重连，Peer 断开后更快恢复。",
+    "master.parrotDelay": "回听（Parrot）通话的转发延迟，单位毫秒。",
+    "master.parrotGrantDemand": "回听通话也发送 Grant Demand。",
+    "master.parrotOnlyToOrginiatingPeer": "回听只发回发起呼叫的 Peer，不广播到其他 Peer。",
+    "master.parrotOverrideSrcId": "回听时使用的源 ID，0 表示保持原电台 ID。",
+    "master.callCollisionTimeout": "两方同时发起呼叫时的切换等待时间（秒）。",
+    "master.subscriberOpRetention": "电台操作记录保留时间（分钟）。",
+    "master.subscriberOpStatusRetention": "电台操作状态记录保留时间（分钟）。",
+    "master.restrictGrantToAffiliatedOnly": "只向已关联该通话组的电台/Peer 下发 Grant。",
+    "master.disallowAdjStsBcast": "禁止向 Peer 广播相邻站点状态。",
+    "master.disallowExtAdjStsBcast": "禁止向其他 FNE 发送 P25 ADJ_STS_BCAST。",
+    "master.disallowRadioMonitor": "不把 Radio Monitor 监听流量转发到其他 Peer。",
+    "master.allowConvSiteAffOverride": "允许常规站覆盖 Affiliation 关联规则。",
+    "master.disallowInCallCtrl": "关闭通话过程中的 In-Call Control 反馈信令。",
+    "master.enableRIDInCallCtrl": "在 In-Call Control 消息中携带发射电台 RID。",
+    "master.rejectUnknownRID": "严格模式：拒绝未在 RID ACL 中登记的电台（RID ACL 页面也可切换）。",
+    "master.disallowCallTerm": "禁止转发 TDULC 呼叫结束消息。",
+    "master.maskOutboundPeerID": "对外隐藏真实 Peer ID（单站点部署无需开启）。",
+    "master.maskOutboundPeerIDForNonPeerLink": "对非 Peer 链路隐藏真实 Peer ID。",
+    "master.filterTerminators": "按目的 ID 过滤 P25 终结器/终止消息，避免广播到无关 Peer。",
+
+    "master.ha.enable": "启用高可用通告（单机部署关闭）。",
+    "master.ha.advertisedWANAddress": "向 Peer 通告的 WAN 地址（HA 使用）。",
+    "master.ha.advertisedWANPort": "向 Peer 通告的 WAN 端口（HA 使用）。",
+    "master.jitterBuffer.enable": "启用自适应抖动缓冲（通常仅特定 Peer 需要）。",
+    "master.jitterBuffer.defaultMaxSize": "抖动缓冲默认最大包数。",
+    "master.jitterBuffer.defaultMaxWait": "抖动缓冲默认最大等待时间（微秒）。",
+    "master.patchStatus.enable": "启用控制台 Patch 状态注册表。",
+    "master.patchStatus.defaultTtlSeconds": "Patch 状态默认有效期（秒）。",
+    "master.patchStatus.minTtlSeconds": "Patch 状态最短有效期（秒）。",
+    "master.patchStatus.maxTtlSeconds": "Patch 状态最长有效期（秒）。",
+    "master.packetData.broadcast": "允许 P25 数据包广播到 IP 池内所有电台。",
+    "master.packetData.disablePacketData": "完全禁用 P25 数据包（SNDCP）服务；OTAR 等数据业务需要保持 false。",
+    "master.packetData.dumpPacketData": "转储数据包数据内容（调试用）。",
+    "master.packetData.verbosePacketData": "输出数据包数据的详细日志。",
+    "master.packetData.ipPool.startAddress": "P25 数据网络分配给电台的 IP 池起始地址。",
+    "master.packetData.ipPool.endAddress": "P25 数据网络分配给电台的 IP 池结束地址。",
+    "master.kmf.enable": "启用 FNE 内置 KMF/OTAR 服务，处理电台密钥请求与远程重密钥。",
+    "master.kmf.otarPort": "KMF 在 P25 数据网络中的 KMM/OTAR UDP 端口（需与电台 OTAR Profile 一致）。",
+    "master.kmf.rsi": "KMF 的 RSI（1-16777215），必须与电台 OTAR Profile 中的 KMF RSI 一致。",
+    "master.kmf.allowRID0": "允许 RID 0 发起 OTAR（仅测试用途）。",
+    "master.kmf.forgeSrcLLId": "OTAR 下行使用伪造源 LLID（仅测试用途）。",
+    "master.kmf.encKeyRequest": "启用 KMM 加密密钥请求选项（需要电台支持）。",
+    "master.kmf.presharedKey": "KMM 加密密钥请求使用的 AES-256 预共享密钥。",
+    "master.kmf.warmStart": "使用 Warm Start 流程（先下发临时 TEK，再下发正式 TEK）。",
+    "master.kmf.changeoverAfterRekey": "重密钥完成后自动发送 Changeover，让电台切换到新 Keyset。",
+    "master.kmf.debug": "输出 KMM/OTAR 调试日志。",
+    "master.privateCallRouting.enable": "启用个呼（Unit-to-Unit）跨 Peer 路由。",
+    "master.privateCallRouting.unknownDestination": "目标未知时的处理方式：reject 拒绝，flood 泛洪。",
+    "master.privateCallRouting.learnFromTraffic": "从流量中自动学习个呼路由。",
+    "master.privateCallRouting.routeLifetime": "学习到的个呼路由有效期（秒）。",
+    "master.privateCallRouting.queryTimeout": "查询目标路由的超时时间（毫秒）。",
+    "master.metrics.enable": "启用运行指标记录。",
+    "master.metrics.logRawData": "记录原始指标数据（日志量较大）。",
+    "master.metrics.influx.enable": "启用 InfluxDB 指标输出。",
+    "master.metrics.influx.serverAddress": "InfluxDB 服务器地址。",
+    "master.metrics.influx.serverPort": "InfluxDB 服务器端口。",
+    "master.metrics.influx.serverToken": "InfluxDB 访问 Token。",
+    "master.metrics.influx.org": "InfluxDB 组织名。",
+    "master.metrics.influx.bucket": "InfluxDB bucket 名称。",
+    "master.metrics.sqlite.enable": "启用 SQLite 指标存储。",
+    "master.metrics.sqlite.file": "SQLite 数据库文件路径。",
+    "master.metrics.sqlite.pruneAfterDays": "指标保留天数，超期自动清理。",
+    "master.metrics.sqlite.pruneIntervalMinutes": "清理任务的执行间隔（分钟）。",
+    "master.crypto_container.enable": "启用加密密钥容器（key_container.ekc），用于 TEK/UKEK 管理。",
+    "master.crypto_container.file": "加密密钥容器文件路径。",
+    "master.crypto_container.password": "密钥容器解密密码；KFDtool 打开导出的 .ekc 也使用此密码。",
+    "master.crypto_container.remoteAccess": "允许远程访问密钥容器（一般保持关闭）。",
+    "master.crypto_container.remoteAccessPassword": "密钥容器远程访问密码。",
+    "master.crypto_container.time": "密钥容器检查/重载周期（秒）。",
+    "master.talkgroup_rules.file": "通话组规则文件路径。",
+    "master.talkgroup_rules.time": "通话组规则检查/重载周期（秒）。",
+    "master.talkgroup_rules.verbose": "输出通话组规则加载日志。",
+    "master.adj_site_map.file": "相邻站点映射文件路径。",
+    "master.adj_site_map.time": "相邻站点映射检查/重载周期（秒）。",
+
+    "system.identity": "本 FNE 的显示名称，用于日志和面板识别。",
+    "system.pingTime": "向 Peer 发送 ping 的间隔（秒，0=默认 5，最大 59）。",
+    "system.maxMissedPings": "连续丢失 ping 达到该次数判定 Peer 离线（0=默认 5）。",
+    "system.aclRuleUpdateTime": "ACL/规则更新周期（分钟，0=默认 10）。",
+    "system.sendTalkgroups": "向已连接 Peer 下发本核心网的通话组 ID 列表。",
+    "system.allowActivityTransfer": "接收 Peer 上报的活动日志（关闭会削弱活动记录）。",
+    "system.peerLinkSaveACL": "保存 Peer 链路配置更新。",
+    "system.allowDiagnosticTransfer": "允许把主机诊断日志发送到网络。",
+    "system.logActivityToLog": "把 Peer 活动日志写入本机日志文件。",
+    "system.restEnable": "启用 REST API；Web 管理台通过它控制 FNE，关闭会导致面板失联。",
+    "system.restAddress": "REST API 监听地址，127.0.0.1 表示仅本机可访问。",
+    "system.restPort": "REST API 监听端口（默认 9990，需与 /etc/dvm-web/config.json 一致）。",
+    "system.restSsl": "REST API 使用 HTTPS。",
+    "system.restSslCertificate": "HTTPS 证书文件。",
+    "system.restSslKey": "HTTPS 私钥文件。",
+    "system.restPassword": "REST API 认证密码（需与 /etc/dvm-web/config.json 一致）。",
+    "system.restDebug": "输出 REST API 调试日志。",
+    "system.radio_id.file": "RID ACL 文件路径。",
+    "system.radio_id.time": "RID ACL 文件检查/重载周期（分钟）。",
+    "system.radio_id.verbose": "输出 RID ACL 加载日志。",
+    "system.radio_alias.file": "电台别名文件路径。",
+    "system.radio_alias.time": "别名文件检查/重载周期（分钟）。",
+    "system.radio_alias.verbose": "输出别名加载日志。",
+    "system.peer_acl.enable": "启用 Peer 白名单，仅允许名单中的基站接入。",
+    "system.peer_acl.file": "Peer 白名单文件路径。",
+    "system.peer_acl.time": "白名单检查/重载周期（分钟）。",
+    "system.peer_acl.verbose": "输出白名单加载日志。",
+
+    "vtun.enable": "创建 P25/DMR 数据包隧道网卡；OTAR 和电台 IP 数据都依赖它。",
+    "vtun.digitalMode": "隧道对应的数字模式：p25 或 dmr。",
+    "vtun.interfaceName": "隧道网卡名称（默认 fne0）。",
+    "vtun.address": "隧道网卡 IP，也就是 FNE/KMF 在 P25 数据网络中的地址。",
+    "vtun.netmask": "隧道网卡子网掩码。",
+    "vtun.broadcast": "隧道网卡广播地址。",
+    "vtun.queue.maxFrames": "隧道发送队列最大帧数。",
+    "vtun.queue.maxBytes": "隧道发送队列最大字节数。",
+    "vtun.qdisc.enable": "为隧道网卡启用流量队列调度。",
+    "vtun.qdisc.kind": "队列调度算法（如 fq_codel）。",
+
+    "peers[$].name": "上游 FNE 连接名称，仅用于显示。",
+    "peers[$].enable": "启用该上游 FNE 连接。",
+    "peers[$].masterAddress": "上游 FNE 地址。",
+    "peers[$].masterPort": "上游 FNE 业务端口。",
+    "peers[$].password": "连接上游 FNE 的接入密码。",
+    "peers[$].peerId": "本连接使用的 Peer ID。",
+    "peers[$].encrypted": "是否加密与上游 FNE 的连接。",
+    "peers[$].presharedKey": "加密连接使用的 AES-256 预共享密钥。",
+    "peers[$].latitude": "站点纬度（用于位置显示）。",
+    "peers[$].longitude": "站点经度。",
+    "peers[$].location": "站点文字位置。",
+    "peers[$].nakFallOver": "上游返回 NAK 时切换到备用连接。",
+    "peers[$].nakFallOverCount": "连续 NAK 多少次后切换。",
+    "peers[$].packetDump": "转储该连接的数据包（调试用）。",
+    "peers[$].debug": "输出该连接的 Debug 日志。",
+}
+
+
+def _field_desc(path):
+    if path in FIELD_DESCRIPTIONS:
+        return FIELD_DESCRIPTIONS[path]
+    m = re.match(r"^peers\[\d+\]\.(.+)$", path)
+    if m:
+        return FIELD_DESCRIPTIONS.get("peers[$]." + m.group(1), "")
+    return ""
+
+
+def write_json(path, obj):
+    directory = os.path.dirname(path)
+    st = os.stat(directory)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".config.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, path)
+
+
+def _join(parent, key):
+    return (parent + "." + key) if parent else key
+
+
+def _strip_quotes(val):
+    v = val.strip()
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        try:
+            return json.loads(v)
+        except ValueError:
+            return v[1:-1]
+    if len(v) >= 2 and v[0] == v[-1] == "'":
+        return v[1:-1].replace("''", "'")
+    return v
+
+
+def _split_comment(rest):
+    quote = None
+    for i, ch in enumerate(rest):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and i > 0 and rest[i - 1] in " \t":
+            cut = i
+            while cut > 0 and rest[cut - 1] in " \t":
+                cut -= 1
+            return rest[:cut], rest[cut:]
+    return rest.rstrip(), ""
+
+
+def _infer(raw):
+    v = raw.strip()
+    if v in ("true", "false"):
+        return "bool", v == "true"
+    if re.fullmatch(r"-?\d+", v):
+        return "int", int(v)
+    if re.fullmatch(r"-?\d+\.\d+(?:[eE][+-]?\d+)?", v):
+        return "float", float(v)
+    return "str", _strip_quotes(v)
+
+
+def _desc(lines, idx):
+    out = []
+    j = idx - 1
+    while j >= 0:
+        s = lines[j].strip()
+        if not s.startswith("#"):
+            break
+        text = s.lstrip("#").strip()
+        if text:
+            out.insert(0, text)
+        j -= 1
+    return " ".join(out)
+
+
+def _section_of(parent):
+    if not parent:
+        return "root"
+    m = re.match(r"([A-Za-z0-9_-]+)", parent)
+    return m.group(1) if m else parent
+
+
+def parse(text):
+    lines = text.splitlines(keepends=True)
+    entries = []
+    stack = []
+    list_counts = {}
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.rstrip("\r\n")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        content = stripped
+        if content.startswith("- "):
+            parent = stack[-1][1] if stack else ""
+            n = list_counts.get((parent, indent), 0)
+            list_counts[(parent, indent)] = n + 1
+            path = ("%s[%d]" % (parent, n)) if parent else ("[%d]" % n)
+            stack.append((indent, path))
+            content = content[2:].strip()
+        m = KEY_RE.match(content)
+        if not m:
+            continue
+        key = m.group(1)
+        rest = m.group(2) or ""
+        parent = stack[-1][1] if stack else ""
+        path = _join(parent, key)
+        if not rest.strip() or rest.strip().startswith("#"):
+            stack.append((indent, path))
+            continue
+        val_raw, _ = _split_comment(rest)
+        typ, val = _infer(val_raw)
+        entries.append({
+            "line": idx,
+            "key": key,
+            "path": path,
+            "parent": parent,
+            "section": _section_of(parent),
+            "type": typ,
+            "value": val,
+            "raw": val_raw.strip(),
+            "sensitive": bool(SENS_RE.search(key)),
+            "desc": _desc(lines, idx),
+        })
+    return entries
+
+
+def _group_label(gid, entries):
+    if gid in GROUP_LABELS:
+        return GROUP_LABELS[gid]
+    if gid.startswith("peers["):
+        name = None
+        for e in entries:
+            if e["path"] == gid + ".name" and e["type"] == "str":
+                name = e["value"]
+                break
+        return "上游 Peer · %s" % name if name else "上游 Peer %s" % gid[gid.index("["):]
+    return gid
+
+
+def build_state(text):
+    entries = parse(text)
+    sections = {}
+    order = []
+    for e in entries:
+        sec = e["section"]
+        if sec not in sections:
+            sections[sec] = {
+                "id": sec,
+                "label": SECTION_LABELS.get(sec, sec),
+                "groups": {},
+                "order": [],
+            }
+            order.append(sec)
+        gid = e["parent"] or "root"
+        sec_obj = sections[sec]
+        if gid not in sec_obj["groups"]:
+            sec_obj["groups"][gid] = {
+                "id": gid,
+                "label": _group_label(gid, entries),
+                "items": [],
+            }
+            sec_obj["order"].append(gid)
+        item = {
+            "path": e["path"],
+            "key": e["key"],
+            "type": e["type"],
+            "sensitive": e["sensitive"],
+            "desc": _field_desc(e["path"]) or e["desc"] or "（该配置项暂无说明）",
+        }
+        if e["sensitive"]:
+            item["value"] = None
+            item["set"] = True
+        else:
+            item["value"] = e["value"]
+        limits = FIELD_LIMITS.get(e["path"])
+        if limits:
+            item["min"], item["max"] = limits
+        options = ENUM_OPTIONS.get(e["path"])
+        if options:
+            item["options"] = options
+        sec_obj["groups"][gid]["items"].append(item)
+
+    out = []
+    known = [s for s in SECTION_ORDER if s in sections]
+    known += [s for s in order if s not in known]
+    for sec in known:
+        obj = sections[sec]
+        out.append({
+            "id": obj["id"],
+            "label": obj["label"],
+            "groups": [obj["groups"][g] for g in obj["order"]],
+        })
+    return {"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "sections": out,
+            "total": len(entries)}
+
+
+def _coerce(e, want):
+    typ = e["type"]
+    path = e["path"]
+    if typ == "bool":
+        if not isinstance(want, bool):
+            raise RuntimeError("%s 需要布尔值" % path)
+        return want
+    if typ == "int":
+        if isinstance(want, bool) or not isinstance(want, int):
+            raise RuntimeError("%s 需要整数" % path)
+        limits = FIELD_LIMITS.get(path)
+        if limits and not (limits[0] <= want <= limits[1]):
+            raise RuntimeError("%s 取值范围为 %d - %d" % (path, limits[0], limits[1]))
+        return want
+    if typ == "float":
+        if isinstance(want, bool) or not isinstance(want, (int, float)):
+            raise RuntimeError("%s 需要数字" % path)
+        return float(want)
+    if not isinstance(want, str):
+        raise RuntimeError("%s 需要字符串" % path)
+    options = ENUM_OPTIONS.get(path)
+    if options and want not in options:
+        raise RuntimeError("%s 只能是 %s" % (path, " / ".join(options)))
+    return want
+
+
+def _serialize(typ, val):
+    if typ == "bool":
+        return "true" if val else "false"
+    if typ == "int":
+        return str(val)
+    if typ == "float":
+        return repr(val)
+    return json.dumps(val, ensure_ascii=False)
+
+
+def apply_changes(text, changes):
+    entries = parse(text)
+    by_path = {e["path"]: e for e in entries}
+    coerced = []
+    for path, want in changes.items():
+        e = by_path.get(path)
+        if e is None:
+            raise RuntimeError("未知配置项: %s" % path)
+        if e["sensitive"] and (want is None or want == ""):
+            continue
+        val = _coerce(e, want)
+        if e["type"] == "str" and val == e["value"]:
+            continue
+        if e["type"] != "str" and val == e["value"]:
+            continue
+        coerced.append((e, val))
+    if not coerced:
+        return text, []
+
+    lines = text.splitlines(keepends=True)
+    changed = []
+    for e, val in coerced:
+        body = lines[e["line"]].rstrip("\r\n")
+        m = re.match(r"^(\s*(?:-\s+)?)([A-Za-z0-9_.-]+:)(\s*)(.*)$", body)
+        if not m:
+            raise RuntimeError("无法改写配置行: %s" % e["path"])
+        prefix, keypart, _, rest = m.groups()
+        _, comment = _split_comment(rest)
+        lines[e["line"]] = prefix + keypart + " " + _serialize(e["type"], val) + comment + "\n"
+        changed.append(e["path"])
+    return "".join(lines), changed
+
+
+def write_state(text):
+    write_json(STATE, build_state(text))
+
+
+def main():
+    if "--init" in sys.argv[1:]:
+        try:
+            with open(FNE_YML, "r", encoding="utf-8") as f:
+                write_state(f.read())
+            print("config state initialized")
+        except Exception as e:  # noqa: BLE001
+            print("init failed: %s" % e, file=sys.stderr)
+            return 1
+        return 0
+
+    if not os.path.isfile(REQ):
+        try:
+            with open(FNE_YML, "r", encoding="utf-8") as f:
+                write_state(f.read())
+        except Exception:
+            pass
+        return 0
+
+    try:
+        with open(REQ, "r", encoding="utf-8") as f:
+            req = json.load(f)
+    except Exception as e:  # noqa: BLE001
+        write_json(RES, {"ok": False, "nonce": "", "error": "请求文件解析失败: %s" % e})
+        try:
+            os.unlink(REQ)
+        except OSError:
+            pass
+        return 0
+
+    nonce = req.get("nonce", "")
+    changes = req.get("changes")
+    result = {"ok": False, "nonce": nonce if isinstance(nonce, str) else ""}
+    try:
+        if (not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{8,64}", nonce)
+                or not isinstance(changes, dict) or not changes):
+            raise RuntimeError("请求字段无效")
+        try:
+            os.unlink(REQ)
+        except OSError:
+            pass
+        with open(FNE_YML, "r", encoding="utf-8") as f:
+            text = f.read()
+        new_text, changed = apply_changes(text, changes)
+        if changed:
+            st = os.stat(FNE_YML)
+            backup = FNE_YML + ".bak.config." + time.strftime("%Y%m%d-%H%M%S")
+            with open(backup, "wb") as bf:
+                bf.write(text.encode("utf-8"))
+            os.chmod(backup, 0o600)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(FNE_YML), prefix=".fne.yml.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(new_text)
+                os.chmod(tmp, st.st_mode & 0o777)
+                os.chown(tmp, st.st_uid, st.st_gid)
+                os.replace(tmp, FNE_YML)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            r = subprocess.run(["systemctl", "restart", FNE_SERVICE],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                raise RuntimeError("已写入 fne.yml 但重启 FNE 失败: %s"
+                                   % (r.stderr or r.stdout or "").strip())
+        write_state(new_text)
+        result.update({"ok": True, "changed": changed, "restarted": bool(changed)})
+    except Exception as e:  # noqa: BLE001
+        result["error"] = str(e)
+    finally:
+        write_json(RES, result)
+        try:
+            os.unlink(REQ)
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

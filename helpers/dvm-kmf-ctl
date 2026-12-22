@@ -1,0 +1,1109 @@
+#!/usr/bin/env python3
+"""Root helper for the DVM web KMF / OTAR page.
+
+Reads a JSON request from /var/lib/dvm-web/kmf-request.json (written by the
+dvm-web service), performs the requested refresh/save action, and writes the
+result and a sanitized state snapshot. Key material and passwords are never
+written to the result/state files.
+"""
+
+import base64
+import gzip
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+STATE_DIR = os.environ.get("DVM_KMF_STATE_DIR") or os.environ.get("DVM_WEB_STATE") or "/var/lib/dvm-web"
+REQ_PATH = os.path.join(STATE_DIR, "kmf-request.json")
+RES_PATH = os.path.join(STATE_DIR, "kmf-result.json")
+STATE_PATH = os.path.join(STATE_DIR, "kmf-state.json")
+
+DVM_DIR = os.environ.get("DVM_KMF_DVM_DIR", "/etc/dvm")
+FNE_YML = os.environ.get("DVM_KMF_FNE_YML", os.path.join(DVM_DIR, "fne.yml"))
+SYSTEMCTL = os.environ.get("DVM_KMF_SYSTEMCTL", "systemctl")
+FNE_SERVICE = os.environ.get("DVM_KMF_FNE_SERVICE", "dvmfne.service")
+WEB_CONFIG = os.environ.get("DVM_WEB_CONFIG", "/etc/dvm-web/config.json")
+KEYSET_STATE = os.environ.get("DVM_KMF_KEYSET_STATE", os.path.join(DVM_DIR, "otar_keyset.state"))
+
+
+KMF_BOOL_FIELDS = (
+    "enable", "warmStart", "changeoverAfterRekey", "debug",
+    "allowRID0", "forgeSrcLLId", "encKeyRequest",
+)
+CRYPTO_BOOL_FIELDS = ("enable",)
+KMF_INT_FIELDS = ("rsi",)
+CRYPTO_INT_FIELDS = ("time",)
+ALLOWED_CHANGES = {
+    "kmf.enable": "bool",
+    "kmf.warmStart": "bool",
+    "kmf.changeoverAfterRekey": "bool",
+    "kmf.debug": "bool",
+    "kmf.allowRID0": "bool",
+    "kmf.forgeSrcLLId": "bool",
+    "kmf.encKeyRequest": "bool",
+    "kmf.rsi": "int",
+    "crypto_container.enable": "bool",
+    "crypto_container.time": "int",
+}
+
+XENC = "http://www.w3.org/2001/04/xmlenc#"
+
+
+def _atomic_write_json(path, obj, mode=0o644):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_lines(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.readlines()
+    except OSError:
+        return None
+
+
+def _strip_yaml_scalar(raw):
+    val = raw.strip()
+    if not val:
+        return ""
+    if val[0] == '"' and len(val) >= 2 and val[-1] == '"':
+        try:
+            return json.loads(val)
+        except ValueError:
+            return val[1:-1]
+    if val[0] == "'" and len(val) >= 2 and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    # Strip trailing comments for unquoted scalars (e.g. "true # note").
+    if " #" in val:
+        val = val.split(" #", 1)[0].rstrip()
+    return val
+
+
+def _parse_bool(raw, default=False):
+    val = _strip_yaml_scalar(raw).lower()
+    if val in ("true", "yes", "on", "1"):
+        return True
+    if val in ("false", "no", "off", "0"):
+        return False
+    return default
+
+
+def _parse_int(raw, default=0):
+    val = _strip_yaml_scalar(raw)
+    if not val:
+        return default
+    try:
+        if val.startswith("$"):
+            return int(val[1:], 16)
+        if val.lower().startswith("0x"):
+            return int(val, 16)
+        return int(val, 10)
+    except ValueError:
+        return default
+
+
+def _section_range(lines, name):
+    """Locate a YAML mapping block by its raw key name and indentation."""
+    start = None
+    indent = None
+    pat = re.compile(r"^(\s*)" + re.escape(name) + r"\s*:\s*(?:#.*)?$")
+    for i, line in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = pat.match(line.rstrip("\r\n"))
+        if m:
+            start = i + 1
+            indent = len(m.group(1))
+            break
+    if start is None:
+        return None
+    end = len(lines)
+    for i in range(start, len(lines)):
+        raw = lines[i]
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        cur_indent = len(raw) - len(raw.lstrip(" "))
+        if cur_indent <= indent:
+            end = i
+            break
+    return start, end, indent
+
+
+def _find_key(lines, section, key):
+    rng = _section_range(lines, section)
+    if rng is None:
+        return None
+    start, end, _ = rng
+    pat = re.compile(r"^(\s*)" + re.escape(key) + r"\s*:(.*)$")
+    for i in range(start, end):
+        raw = lines[i]
+        if raw.lstrip().startswith("#"):
+            continue
+        m = pat.match(raw.rstrip("\r\n"))
+        if m:
+            return i, len(m.group(1)), m.group(2)
+    return None
+
+
+def _section_values(lines, section):
+    out = {}
+    rng = _section_range(lines, section)
+    if rng is None:
+        return out
+    start, end, _ = rng
+    pat = re.compile(r"^(\s*)([A-Za-z0-9_.\-]+)\s*:(.*)$")
+    for i in range(start, end):
+        raw = lines[i].rstrip("\r\n")
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        m = pat.match(raw)
+        if m:
+            out[m.group(2)] = m.group(3)
+    return out
+
+
+def _set_section_value(lines, section, key, new_value):
+    found = _find_key(lines, section, key)
+    if found is not None:
+        idx, indent, _ = found
+        lines[idx] = "%s%s: %s\n" % (" " * indent, key, new_value)
+        return
+    rng = _section_range(lines, section)
+    if rng is None:
+        raise ValueError("fne.yml 中未找到配置段 %s" % section)
+    start, end, section_indent = rng
+    insert_at = end
+    # Insert before trailing blank lines so the section stays tidy.
+    while insert_at > start and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    lines.insert(insert_at, "%s%s: %s\n" % (" " * (section_indent + 4), key, new_value))
+
+
+def _plain_bool(val):
+    return "true" if val else "false"
+
+
+def _resolve_ekc_path(configured):
+    if not configured:
+        configured = "key_container.ekc"
+    if os.path.isabs(configured):
+        return configured
+    return os.path.join(DVM_DIR, configured)
+
+
+def _local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def _child(node, name):
+    for c in list(node):
+        if _local(c.tag) == name:
+            return c
+    return None
+
+
+def _children(node, name):
+    return [c for c in list(node) if _local(c.tag) == name]
+
+
+def _text(node, name, default=""):
+    c = _child(node, name)
+    if c is None or c.text is None:
+        return default
+    return c.text.strip()
+
+
+def _load_container(password, configured_file):
+    info = {
+        "configuredFile": configured_file or "",
+        "resolvedFile": _resolve_ekc_path(configured_file) if configured_file else "",
+        "exists": False,
+        "size": 0,
+        "modified": "",
+        "decryptOk": False,
+        "error": None,
+        "outerVersion": "",
+        "innerVersion": "",
+        "teks": [],
+        "ukeks": [],
+        "llas": [],
+    }
+    path = info["resolvedFile"]
+    if not path:
+        info["error"] = "未配置 key_container.file"
+        return info
+    try:
+        st = os.stat(path)
+    except OSError:
+        info["error"] = "密钥容器文件不存在"
+        return info
+    info["exists"] = True
+    info["size"] = st.st_size
+    info["modified"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))
+    if not password:
+        info["error"] = "crypto_container.password 未配置"
+        return info
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        if len(raw) < 4:
+            raise ValueError("file too short")
+        outer_len = struct.unpack("<I", raw[:4])[0]
+        body = raw[4:]
+        if body[:2] == b"\x1f\x8b":
+            outer_xml = gzip.decompress(body)
+        else:
+            outer_xml = body[:outer_len]
+        outer = ET.fromstring(outer_xml)
+        info["outerVersion"] = outer.attrib.get("version", "")
+        kd = _child(outer, "KeyDerivation")
+        ed = _child(outer, "EncryptedData")
+        if kd is None or ed is None:
+            raise ValueError("missing outer container fields")
+        algo = _text(kd, "DerivationAlgorithm", "PBKDF2").upper()
+        hash_name = _text(kd, "HashAlgorithm", "SHA512").upper()
+        salt = base64.b64decode(_text(kd, "Salt"))
+        iterations = int(_text(kd, "IterationCount", "100000"))
+        key_len = int(_text(kd, "KeyLength", "32"))
+        if algo != "PBKDF2":
+            raise ValueError("unsupported derivation algorithm")
+        if hash_name not in ("SHA512", "SHA256", "SHA1"):
+            raise ValueError("unsupported hash algorithm")
+        cipher_data = _child(ed, "CipherData")
+        if cipher_data is None:
+            raise ValueError("missing CipherData")
+        blob = base64.b64decode(_text(cipher_data, "CipherValue"))
+        if len(blob) < 32:
+            raise ValueError("cipher value too short")
+        iv, ciphertext = blob[:16], blob[16:]
+        method_el = _child(ed, "EncryptionMethod")
+        method = (method_el.attrib.get("Algorithm", "") if method_el is not None else "").lower()
+        if method.endswith("aes256-cbc"):
+            expected_len = 32
+        elif method.endswith("aes128-cbc"):
+            expected_len = 16
+        else:
+            raise ValueError("unsupported cipher")
+        if key_len != expected_len and key_len not in (16, 24, 32):
+            raise ValueError("unsupported key length")
+        key = hashlib.pbkdf2_hmac(hash_name.lower(), password.encode("utf-8"), salt, iterations, key_len)
+
+        from cryptography.hazmat.primitives import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        padded = dec.update(ciphertext) + dec.finalize()
+        unpadder = padding.PKCS7(128).unpadder()
+        inner_xml = unpadder.update(padded) + unpadder.finalize()
+        inner = ET.fromstring(inner_xml)
+        info["innerVersion"] = inner.attrib.get("version", "")
+
+        def item_meta(node, with_rsi):
+            item = {
+                "name": _text(node, "Name"),
+                "keysetId": _parse_int(_text(node, "KeysetId"), 0),
+                "sln": _parse_int(_text(node, "Sln"), 0),
+                "algId": _parse_int(_text(node, "AlgorithmId"), 0),
+                "kId": _parse_int(_text(node, "KeyId"), 0),
+            }
+            if with_rsi:
+                item["rsiId"] = _parse_int(_text(node, "RsiId"), 0)
+            return item
+
+        keys_node = _child(inner, "Keys")
+        if keys_node is not None:
+            info["teks"] = [item_meta(n, False) for n in _children(keys_node, "KeyItem")]
+        ukeks_node = _child(inner, "UKEKs")
+        if ukeks_node is not None:
+            info["ukeks"] = [item_meta(n, True) for n in _children(ukeks_node, "RSIKeyItem")]
+        llas_node = _child(inner, "LLAs")
+        if llas_node is not None:
+            info["llas"] = [item_meta(n, True) for n in _children(llas_node, "RSIKeyItem")]
+        info["teks"].sort(key=lambda x: (x.get("kId", 0), x.get("sln", 0)))
+        info["ukeks"].sort(key=lambda x: (x.get("rsiId", 0), x.get("kId", 0)))
+        info["llas"].sort(key=lambda x: (x.get("rsiId", 0), x.get("kId", 0)))
+        info["decryptOk"] = True
+    except Exception as e:
+        # Never include file contents, password, or key bytes in errors.
+        info["error"] = "密钥容器解析失败（%s）" % type(e).__name__
+    return info
+
+
+def _fne_credentials():
+    url = os.environ.get("DVM_FNE_URL", "")
+    password = os.environ.get("DVM_FNE_PASSWORD", "")
+    try:
+        with open(WEB_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        fne = cfg.get("fne") if isinstance(cfg, dict) else None
+        if isinstance(fne, dict):
+            url = fne.get("url") or url
+            password = fne.get("password") or password
+    except (OSError, ValueError):
+        pass
+    return (url or "http://127.0.0.1:9990").rstrip("/"), str(password or "")
+
+
+def _fne_request(method, path, payload=None, timeout=10):
+    base, password = _fne_credentials()
+    if not password:
+        raise ValueError("FNE REST 认证密码未配置")
+
+    digest = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    auth_body = json.dumps({"auth": digest}).encode("utf-8")
+    req = urllib.request.Request(base + "/auth", data=auth_body, method="PUT",
+        headers={"Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+    try:
+        token = json.loads(raw).get("token")
+    except ValueError:
+        token = None
+    if not token:
+        raise ValueError("FNE REST 认证失败")
+
+    data = None
+    headers = {"X-DVM-Auth-Token": str(token), "Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            msg = json.loads(raw).get("message", raw)
+        except ValueError:
+            msg = raw
+        raise ValueError("FNE 请求失败: %s" % (msg or ("HTTP %s" % e.code)))
+    try:
+        return json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        return {"message": raw[:200]}
+
+
+def _try_reload_crypto():
+    try:
+        _fne_request("GET", "/reload-crypto", timeout=8)
+        return True, None
+    except Exception as e:
+        return False, "密钥容器已写入，但 FNE 热加载请求失败（%s）；FNE 会在下次定时加载时读取" % e
+
+
+def _read_keyset_state():
+    entries = []
+    try:
+        with open(KEYSET_STATE, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                    entries.append({"rsi": int(parts[0]), "keyset": int(parts[1])})
+    except OSError:
+        pass
+    entries.sort(key=lambda x: x["rsi"])
+    return entries
+
+
+def _strip_ns(elem):
+    for node in elem.iter():
+        if isinstance(node.tag, str):
+            if "}" in node.tag:
+                node.tag = node.tag.split("}", 1)[1]
+            if ":" in node.tag:
+                node.tag = node.tag.split(":", 1)[-1]
+        for key in list(node.attrib.keys()):
+            if "}" in key or ":" in key:
+                val = node.attrib.pop(key)
+                node.attrib[key.split("}", 1)[-1].split(":", 1)[-1]] = val
+
+
+def _open_inner_container(password, configured_file):
+    path = _resolve_ekc_path(configured_file)
+    if not password:
+        raise ValueError("crypto_container.password 未配置")
+    with open(path, "rb") as f:
+        raw = f.read()
+    if len(raw) < 8:
+        raise ValueError("密钥容器文件过短")
+    outer_declared_len = struct.unpack("<I", raw[:4])[0]
+    body = raw[4:]
+    if body[:2] == b"\x1f\x8b":
+        outer_xml = gzip.decompress(body)
+    else:
+        outer_xml = body[:outer_declared_len]
+    outer = ET.fromstring(outer_xml)
+    kd = _child(outer, "KeyDerivation")
+    ed = _child(outer, "EncryptedData")
+    if kd is None or ed is None:
+        raise ValueError("外层容器缺少 KeyDerivation / EncryptedData")
+    algo = _text(kd, "DerivationAlgorithm", "PBKDF2").upper()
+    hash_name = _text(kd, "HashAlgorithm", "SHA512").upper()
+    salt = base64.b64decode(_text(kd, "Salt"))
+    iterations = int(_text(kd, "IterationCount", "100000"))
+    key_len = int(_text(kd, "KeyLength", "32"))
+    if algo != "PBKDF2":
+        raise ValueError("不支持的密钥派生算法")
+    if hash_name not in ("SHA512", "SHA256", "SHA1"):
+        raise ValueError("不支持的摘要算法")
+    method_el = _child(ed, "EncryptionMethod")
+    method = (method_el.attrib.get("Algorithm", "") if method_el is not None else "").lower()
+    if not method.endswith("aes256-cbc"):
+        raise ValueError("仅支持 AES-256-CBC 密钥容器")
+    cipher_data = _child(ed, "CipherData")
+    if cipher_data is None:
+        raise ValueError("外层容器缺少 CipherData")
+    blob = base64.b64decode(_text(cipher_data, "CipherValue"))
+    if len(blob) < 32 or (len(blob) - 16) % 16:
+        raise ValueError("加密数据长度无效")
+    iv, ciphertext = blob[:16], blob[16:]
+
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    key = hashlib.pbkdf2_hmac(hash_name.lower(), password.encode("utf-8"), salt, iterations, key_len)
+    dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    padded = dec.update(ciphertext) + dec.finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    inner_xml = unpadder.update(padded) + unpadder.finalize()
+    inner = ET.fromstring(inner_xml)
+    _strip_ns(inner)
+    return {
+        "path": path,
+        "outerXml": outer_xml,
+        "inner": inner,
+        "salt": salt,
+        "iterations": iterations,
+        "keyLength": key_len,
+        "hash": hash_name,
+    }
+
+
+def _save_inner_container(doc, password):
+    inner = doc["inner"]
+    inner_xml = ET.tostring(inner, encoding="utf-8", xml_declaration=True)
+
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    key = hashlib.pbkdf2_hmac(doc["hash"].lower(), password.encode("utf-8"), doc["salt"], doc["iterations"], doc["keyLength"])
+    iv = os.urandom(16)
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(inner_xml) + padder.finalize()
+    enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    ciphertext = enc.update(padded) + enc.finalize()
+    new_value = base64.b64encode(iv + ciphertext)
+    outer_xml, count = re.subn(
+        rb"(<(?:[A-Za-z0-9_.-]+:)?CipherValue\b[^>]*>).*?(</(?:[A-Za-z0-9_.-]+:)?CipherValue>)",
+        lambda m: m.group(1) + new_value + m.group(2), doc["outerXml"], count=1, flags=re.S)
+    if count != 1:
+        raise ValueError("外层容器中未找到 CipherValue")
+    payload = struct.pack("<I", len(outer_xml)) + gzip.compress(outer_xml, mtime=0)
+
+    path = doc["path"]
+    st = os.stat(path)
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    backup = "%s.bak.kmf.%s" % (path, stamp)
+    if os.path.exists(backup):
+        backup = "%s.%d" % (backup, os.getpid())
+    shutil.copy2(path, backup)
+
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "wb") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except (OSError, AttributeError):
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return backup
+
+
+def _key_container_name(kind):
+    return {"tek": "Keys", "ukek": "UKEKs", "lla": "LLAs"}.get(kind)
+
+
+def _key_item_tag(kind):
+    return "KeyItem" if kind == "tek" else "RSIKeyItem"
+
+
+def _find_key_item(inner, kind, k_id, rsi_id=None):
+    container = _child(inner, _key_container_name(kind))
+    if container is None:
+        return container, None
+    for item in _children(container, _key_item_tag(kind)):
+        if kind != "tek" and _parse_int(_text(item, "RsiId"), -1) != int(rsi_id):
+            continue
+        if _parse_int(_text(item, "KeyId"), -1) == int(k_id):
+            return container, item
+    return container, None
+
+
+def _set_item_text(item, name, value):
+    child = _child(item, name)
+    if child is None:
+        child = ET.SubElement(item, name)
+    child.text = str(value)
+
+
+def _normalize_hex_key(value):
+    text = re.sub(r"[\s:_-]", "", str(value or "")).upper()
+    if not text:
+        return ""
+    if not re.fullmatch(r"[0-9A-F]+", text) or len(text) % 2:
+        raise ValueError("密钥必须是十六进制字符串")
+    if len(text) not in (32, 48, 64):
+        raise ValueError("密钥长度必须为 16 / 24 / 32 字节（对应 32 / 48 / 64 个十六进制字符）")
+    return text
+
+
+def _key_metadata(item, kind):
+    out = {
+        "type": kind,
+        "name": _text(item, "Name"),
+        "keysetId": _parse_int(_text(item, "KeysetId"), 0),
+        "sln": _parse_int(_text(item, "Sln"), 0),
+        "algId": _parse_int(_text(item, "AlgorithmId"), 0),
+        "kId": _parse_int(_text(item, "KeyId"), 0),
+    }
+    if kind != "tek":
+        out["rsiId"] = _parse_int(_text(item, "RsiId"), 0)
+    return out
+
+
+def _key_set(req):
+    kind = str(req.get("type", "")).lower()
+    if kind not in ("tek", "ukek", "lla"):
+        raise ValueError("密钥类型必须是 tek / ukek / lla")
+    data = req.get("key")
+    if not isinstance(data, dict):
+        raise ValueError("缺少密钥数据")
+    name = str(data.get("name", "")).strip()
+    if not name or len(name) > 64:
+        raise ValueError("名称必须为 1 - 64 个字符")
+    keyset_id = int(data.get("keysetId", 1))
+    sln = int(data.get("sln", 0))
+    alg_id = int(data.get("algId", 132))
+    k_id = int(data.get("kId", 0))
+    rsi_id = int(data.get("rsiId", 0))
+    original_k_id = int(req.get("originalKId", k_id))
+    original_rsi_id = int(req.get("originalRsiId", rsi_id))
+    if not (1 <= keyset_id <= 15):
+        raise ValueError("Keyset ID 取值范围为 1 - 15")
+    if not (0 <= sln <= 4095):
+        raise ValueError("SLN 取值范围为 0 - 4095")
+    if not (0 <= alg_id <= 255):
+        raise ValueError("算法 ID 取值范围为 0 - 255")
+    if not (0 <= k_id <= 65535) or not (0 <= original_k_id <= 65535):
+        raise ValueError("Key ID 取值范围为 0 - 65535")
+    if kind != "tek" and not (1 <= rsi_id <= 16777215):
+        raise ValueError("RSI 取值范围为 1 - 16777215")
+    key_hex = _normalize_hex_key(data.get("key", ""))
+    if alg_id == 132 and key_hex and len(key_hex) != 64:
+        raise ValueError("AES-256 密钥必须为 64 个十六进制字符")
+
+    lines = _read_lines(FNE_YML)
+    if lines is None:
+        raise ValueError("无法读取 %s" % FNE_YML)
+    cfg, password = _read_config(lines)
+    doc = _open_inner_container(password, cfg["crypto"].get("file", ""))
+    inner = doc["inner"]
+
+    container, item = _find_key_item(inner, kind, original_k_id, original_rsi_id)
+    if container is None:
+        container = ET.SubElement(inner, _key_container_name(kind))
+    is_new = item is None
+    if is_new:
+        if not key_hex:
+            raise ValueError("新增密钥时必须填写密钥值")
+        item = ET.SubElement(container, _key_item_tag(kind))
+    if kind != "tek":
+        _set_item_text(item, "RsiId", rsi_id)
+    _set_item_text(item, "Name", name)
+    _set_item_text(item, "KeysetId", keyset_id)
+    _set_item_text(item, "Sln", sln)
+    _set_item_text(item, "AlgorithmId", alg_id)
+    _set_item_text(item, "KeyId", k_id)
+    if key_hex:
+        _set_item_text(item, "Key", key_hex)
+    elif _child(item, "Key") is None or not (_text(item, "Key") or "").strip():
+        raise ValueError("密钥值不能为空")
+
+    backup = _save_inner_container(doc, password)
+    reloaded, warning = _try_reload_crypto()
+    result = {
+        "type": kind,
+        "created": is_new,
+        "backup": backup,
+        "reloaded": reloaded,
+        "key": _key_metadata(item, kind),
+    }
+    if warning:
+        result["warning"] = warning
+    return result
+
+
+def _key_delete(req):
+    kind = str(req.get("type", "")).lower()
+    if kind not in ("tek", "ukek", "lla"):
+        raise ValueError("密钥类型必须是 tek / ukek / lla")
+    k_id = int(req.get("kId", -1))
+    rsi_id = int(req.get("rsiId", 0))
+    lines = _read_lines(FNE_YML)
+    if lines is None:
+        raise ValueError("无法读取 %s" % FNE_YML)
+    cfg, password = _read_config(lines)
+    doc = _open_inner_container(password, cfg["crypto"].get("file", ""))
+    container, item = _find_key_item(doc["inner"], kind, k_id, rsi_id)
+    if item is None or container is None:
+        raise ValueError("未找到指定的密钥条目")
+    container.remove(item)
+    total = 0
+    for name in ("Keys", "UKEKs", "LLAs"):
+        node = _child(doc["inner"], name)
+        if node is not None:
+            total += len(list(node))
+    if total == 0:
+        raise ValueError("不能删除密钥容器中的全部密钥")
+    backup = _save_inner_container(doc, password)
+    reloaded, warning = _try_reload_crypto()
+    result = {"deleted": {"type": kind, "kId": k_id, "rsiId": rsi_id},
+        "backup": backup, "reloaded": reloaded}
+    if warning:
+        result["warning"] = warning
+    return result
+
+
+def _iso10126_pad(data):
+    n = 16 - (len(data) % 16)
+    return data + os.urandom(n - 1) + bytes([n])
+
+
+def _build_kfd_v1_container(items, password):
+    inner = ET.Element("InnerContainer", version="1.0")
+    keys = ET.SubElement(inner, "Keys")
+    for idx, entry in enumerate(items, 1):
+        item = ET.SubElement(keys, "KeyItem")
+        fields = [
+            ("Id", str(idx)),
+            ("Name", entry["name"]),
+            ("ActiveKeyset", "true" if entry.get("active", True) else "false"),
+            ("KeysetId", str(entry["keysetId"])),
+            ("Sln", str(entry["sln"])),
+        ]
+        if entry["type"] == "tek":
+            fields += [("KeyTypeAuto", "true"), ("KeyTypeTek", "false"), ("KeyTypeKek", "false")]
+        else:
+            fields += [("KeyTypeAuto", "false"), ("KeyTypeTek", "false"), ("KeyTypeKek", "true")]
+        fields += [
+            ("KeyId", str(entry["kId"])),
+            ("AlgorithmId", str(entry["algId"])),
+            ("Key", entry["key"].upper()),
+        ]
+        for tag, text in fields:
+            ET.SubElement(item, tag).text = text
+    ET.SubElement(inner, "NextKeyNumber").text = str(len(items) + 1)
+    ET.SubElement(inner, "Groups")
+    ET.SubElement(inner, "NextGroupNumber").text = "1"
+    inner_xml = b'<?xml version="1.0" encoding="utf-8"?>' + ET.tostring(inner, encoding="utf-8")
+
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    salt = os.urandom(32)
+    iv = os.urandom(16)
+    iterations = 100000
+    key = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, iterations, 32)
+    enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    ciphertext = enc.update(_iso10126_pad(inner_xml)) + enc.finalize()
+
+    outer = ET.Element("OuterContainer", version="1.0")
+    kd = ET.SubElement(outer, "KeyDerivation")
+    for tag, text in (
+        ("DerivationAlgorithm", "PBKDF2"),
+        ("HashAlgorithm", "SHA512"),
+        ("Salt", base64.b64encode(salt).decode("ascii")),
+        ("IterationCount", str(iterations)),
+        ("KeyLength", "32"),
+    ):
+        ET.SubElement(kd, tag).text = text
+    ed = ET.SubElement(outer, "EncryptedData", Type="http://www.w3.org/2001/04/xmlenc#Element",
+        xmlns="http://www.w3.org/2001/04/xmlenc#")
+    ET.SubElement(ed, "EncryptionMethod", Algorithm="http://www.w3.org/2001/04/xmlenc#aes256-cbc")
+    cd = ET.SubElement(ed, "CipherData")
+    ET.SubElement(cd, "CipherValue").text = base64.b64encode(iv + ciphertext).decode("ascii")
+    outer_xml = b'<?xml version="1.0" encoding="utf-8"?>' + ET.tostring(outer, encoding="utf-8")
+    return struct.pack("<I", len(outer_xml)) + gzip.compress(outer_xml, mtime=0)
+
+
+def _collect_export_items(inner, req):
+    want_all = bool(req.get("all"))
+    kind = str(req.get("type", "")).lower()
+    k_id = int(req.get("kId", -1))
+    rsi_id = int(req.get("rsiId", 0))
+    items = []
+    groups = (("Keys", "KeyItem", "tek"), ("UKEKs", "RSIKeyItem", "ukek"), ("LLAs", "RSIKeyItem", "lla"))
+    for container_tag, item_tag, entry_type in groups:
+        container = _child(inner, container_tag)
+        if container is None:
+            continue
+        for item in _children(container, item_tag):
+            key_hex = _normalize_hex_key(_text(item, "Key"))
+            if not key_hex:
+                continue
+            entry = {
+                "type": entry_type,
+                "active": (_text(item, "ActiveKeyset") or "true").strip().lower() in ("1", "true", "yes"),
+                "name": _text(item, "Name") or ("%s %u" % (entry_type.upper(), _parse_int(_text(item, "KeyId"), 0))),
+                "keysetId": _parse_int(_text(item, "KeysetId"), 0),
+                "sln": _parse_int(_text(item, "Sln"), 0),
+                "algId": _parse_int(_text(item, "AlgorithmId"), 0),
+                "kId": _parse_int(_text(item, "KeyId"), 0),
+                "rsiId": _parse_int(_text(item, "RsiId"), 0) if entry_type != "tek" else 0,
+                "key": key_hex,
+            }
+            if not want_all:
+                if entry["type"] != kind or entry["kId"] != k_id:
+                    continue
+                if entry["type"] != "tek" and entry["rsiId"] != rsi_id:
+                    continue
+            items.append(entry)
+    return items
+
+
+def _safe_export_name(name, entry):
+    """Build a download filename from a key Name, safe for Linux and Windows."""
+    fallback = "%s-%u" % (entry["type"].upper(), entry["kId"])
+    if entry["type"] != "tek":
+        fallback += "-RSI%u" % entry["rsiId"]
+    text = "".join(ch for ch in str(name or "") if ord(ch) >= 0x20 and ord(ch) != 0x7f)
+    text = re.sub(r'[\\/:*?"<>|]', "_", text)
+    text = text.strip().strip(".").strip()
+    if len(text) > 100:
+        text = text[:100].rstrip(" .")
+    if text.lower().endswith(".ekc"):
+        text = text[:-4].rstrip(" .")
+    if not text:
+        text = fallback
+    if text.upper() in ("CON", "PRN", "AUX", "NUL") or re.fullmatch(r"(?:COM|LPT)[1-9]", text.upper()):
+        text = "_" + text
+    return text + ".ekc"
+
+
+def _key_export(req):
+    lines = _read_lines(FNE_YML)
+    if lines is None:
+        raise ValueError("无法读取 %s" % FNE_YML)
+    cfg, password = _read_config(lines)
+    doc = _open_inner_container(password, cfg["crypto"].get("file", ""))
+    items = _collect_export_items(doc["inner"], req)
+    if not items:
+        raise ValueError("未找到指定的密钥条目")
+    blob = _build_kfd_v1_container(items, password)
+
+    nonce = str(req.get("nonce", ""))
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", nonce):
+        nonce = secrets.token_hex(8)
+    name = "kmf-export-%s.ekc" % nonce
+    download_name = name
+    if not req.get("all") and len(items) == 1:
+        download_name = _safe_export_name(items[0]["name"], items[0])
+    path = os.path.join(STATE_DIR, name)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(blob)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    try:
+        req_stat = os.stat(REQ_PATH)
+        os.chown(path, req_stat.st_uid, req_stat.st_gid)
+    except OSError:
+        pass
+    return {"exportFile": name, "downloadName": download_name,
+            "format": "kfd-v1", "count": len(items)}
+
+
+def _keyset_set(req):
+    rsi = int(req.get("rsi", 0))
+    keyset = int(req.get("keyset", 0))
+    if not (1 <= rsi <= 16777215):
+        raise ValueError("RSI 取值范围为 1 - 16777215")
+    if not (1 <= keyset <= 15):
+        raise ValueError("Keyset 取值范围为 1 - 15")
+    lines = []
+    found = False
+    try:
+        with open(KEYSET_STATE, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == rsi:
+                    lines.append("%u %u\n" % (rsi, keyset))
+                    found = True
+                else:
+                    lines.append(line if line.endswith("\n") else line + "\n")
+    except OSError:
+        pass
+    if not found:
+        lines.append("%u %u\n" % (rsi, keyset))
+
+    backup = None
+    if os.path.exists(KEYSET_STATE):
+        backup = "%s.bak.kmf.%s" % (KEYSET_STATE, time.strftime("%Y%m%d%H%M%S"))
+        shutil.copy2(KEYSET_STATE, backup)
+    tmp = "%s.tmp.%d" % (KEYSET_STATE, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, KEYSET_STATE)
+
+    reloaded = False
+    warning = None
+    try:
+        _fne_request("GET", "/reload-keysets", timeout=8)
+        reloaded = True
+    except Exception as e:
+        warning = "当前 Keyset 已写入，但 FNE 热加载失败（%s）；将在 FNE 重启后生效" % e
+    return {"rsi": rsi, "keyset": keyset, "backup": backup, "reloaded": reloaded, "warning": warning}
+
+
+def _read_config(lines):
+    kmf = _section_values(lines, "kmf")
+    crypto = _section_values(lines, "crypto_container")
+    cfg = {
+        "kmf": {
+            "enable": _parse_bool(kmf.get("enable", "false")),
+            "otarPort": _parse_int(kmf.get("otarPort", "64414"), 64414),
+            "rsi": _parse_int(kmf.get("rsi", "0"), 0),
+            "warmStart": _parse_bool(kmf.get("warmStart", "false")),
+            "changeoverAfterRekey": _parse_bool(kmf.get("changeoverAfterRekey", "false")),
+            "debug": _parse_bool(kmf.get("debug", "false")),
+            "allowRID0": _parse_bool(kmf.get("allowRID0", "false")),
+            "forgeSrcLLId": _parse_bool(kmf.get("forgeSrcLLId", "false")),
+            "encKeyRequest": _parse_bool(kmf.get("encKeyRequest", "false")),
+        },
+        "crypto": {
+            "enable": _parse_bool(crypto.get("enable", "false")),
+            "file": _strip_yaml_scalar(crypto.get("file", "")),
+            "time": _parse_int(crypto.get("time", "0"), 0),
+            "remoteAccess": _parse_bool(crypto.get("remoteAccess", "false")),
+        },
+    }
+    password = _strip_yaml_scalar(crypto.get("password", ""))
+    return cfg, password
+
+
+def build_state():
+    lines = _read_lines(FNE_YML)
+    config = {
+        "kmf": {
+            "enable": False, "otarPort": 64414, "rsi": 0, "warmStart": False,
+            "changeoverAfterRekey": False, "debug": False, "allowRID0": False,
+            "forgeSrcLLId": False, "encKeyRequest": False,
+        },
+        "crypto": {"enable": False, "file": "", "time": 0, "remoteAccess": False},
+    }
+    container = {
+        "configuredFile": "", "resolvedFile": "", "exists": False, "size": 0,
+        "modified": "", "decryptOk": False, "error": "fne.yml 不存在或无法读取",
+        "outerVersion": "", "innerVersion": "", "teks": [], "ukeks": [], "llas": [],
+    }
+    if lines is not None:
+        config, password = _read_config(lines)
+        container = _load_container(password, config["crypto"].get("file", ""))
+        # Do not carry any password-related fields into state.
+    return {
+        "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "fneYml": FNE_YML,
+        "config": config,
+        "container": container,
+        "keysets": _read_keyset_state(),
+    }
+
+
+def refresh_state(write_result=None):
+    state = build_state()
+    _atomic_write_json(STATE_PATH, state, 0o644)
+    if write_result is not None:
+        write_result["state"] = {"updated": state["updated"]}
+    return state
+
+
+def apply_changes(changes):
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("没有需要保存的 KMF 配置更改")
+    lines = _read_lines(FNE_YML)
+    if lines is None:
+        raise ValueError("无法读取 %s" % FNE_YML)
+    current_cfg, _ = _read_config(lines)
+    section_map = {
+        "kmf": current_cfg["kmf"],
+        "crypto_container": {
+            "enable": current_cfg["crypto"]["enable"],
+            "time": current_cfg["crypto"]["time"],
+        },
+    }
+    changed = []
+    for flat_key, val in changes.items():
+        if flat_key not in ALLOWED_CHANGES:
+            raise ValueError("不支持的配置项: %s" % flat_key)
+        section, key = flat_key.split(".", 1)
+        kind = ALLOWED_CHANGES[flat_key]
+        if kind == "bool":
+            if not isinstance(val, bool):
+                raise ValueError("%s 必须是布尔值" % flat_key)
+            new_val = _plain_bool(val)
+            cur_val = bool(section_map[section].get(key))
+        else:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError("%s 必须是整数" % flat_key)
+            if key == "rsi" and not (1 <= val <= 16777215):
+                raise ValueError("KMF RSI 取值范围为 1 - 16777215")
+            if key == "time" and not (1 <= val <= 86400):
+                raise ValueError("密钥容器热加载周期取值范围为 1 - 86400 秒")
+            new_val = str(val)
+            cur_val = int(section_map[section].get(key, 0))
+        if (kind == "bool" and bool(val) == cur_val) or (kind == "int" and val == cur_val):
+            continue
+        _set_section_value(lines, section, key, new_val)
+        changed.append(flat_key)
+
+    if not changed:
+        return [], False
+
+    st = os.stat(FNE_YML)
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    backup = "%s.bak.kmf.%s" % (FNE_YML, stamp)
+    if os.path.exists(backup):
+        backup = "%s.%d" % (backup, os.getpid())
+    shutil.copy2(FNE_YML, backup)
+
+    tmp = "%s.tmp.%d" % (FNE_YML, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    try:
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except (OSError, AttributeError):
+            pass
+        os.replace(tmp, FNE_YML)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+    restarted = False
+    proc = subprocess.run([SYSTEMCTL, "restart", FNE_SERVICE], capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        raise ValueError("已写入 fne.yml 但重启 FNE 失败: %s" % (proc.stderr.strip() or proc.stdout.strip() or "unknown"))
+    restarted = True
+    return changed, restarted
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "--init":
+        req = {"action": "refresh", "nonce": ""}
+    elif os.path.isfile(REQ_PATH):
+        try:
+            with open(REQ_PATH, "r", encoding="utf-8") as f:
+                req = json.load(f)
+        except (OSError, ValueError) as e:
+            result = {"ok": False, "nonce": "", "error": "请求文件解析失败: %s" % e}
+            _atomic_write_json(RES_PATH, result, 0o644)
+            return 0
+    else:
+        # Path/service activation without a request: refresh the cached state.
+        try:
+            refresh_state()
+        except Exception as e:
+            _atomic_write_json(RES_PATH, {"ok": False, "nonce": "", "error": str(e)}, 0o644)
+        return 0
+
+    if not isinstance(req, dict):
+        req = {}
+    action = str(req.get("action", "refresh"))
+    nonce = req.get("nonce", "")
+    result = {"ok": False, "nonce": nonce}
+    try:
+        if action == "refresh":
+            refresh_state(result)
+            result["ok"] = True
+        elif action == "save":
+            changes = req.get("changes")
+            changed, restarted = apply_changes(changes)
+            result["changed"] = changed
+            result["restarted"] = restarted
+            refresh_state(result)
+            result["ok"] = True
+        elif action == "key_set":
+            result["key"] = _key_set(req)
+            refresh_state(result)
+            result["ok"] = True
+        elif action == "key_delete":
+            result["deleted"] = _key_delete(req)
+            refresh_state(result)
+            result["ok"] = True
+        elif action == "key_export":
+            result.update(_key_export(req))
+            refresh_state(result)
+            result["ok"] = True
+        elif action == "keyset_set":
+            result["keyset"] = _keyset_set(req)
+            refresh_state(result)
+            result["ok"] = True
+        else:
+            raise ValueError("不支持的操作: %s" % action)
+    except Exception as e:
+        result["ok"] = False
+        result["error"] = str(e)
+    _atomic_write_json(RES_PATH, result, 0o644)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

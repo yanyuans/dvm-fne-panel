@@ -1,0 +1,7 @@
+[Unit]
+Description=Apply DVM FNE RID ACL strict-mode toggle request
+After=dvmfne.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dvm-acl-toggle
