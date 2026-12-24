@@ -119,6 +119,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11.99 18.54l-7.37-5.73L3 14.07l9 7 9-7-1.63-1.27-7.38 5.74zM12 16l7.36-5.73L21 9l-9-7-9 7 1.63 1.27L12 16z"/></svg>
           <span>Keyset</span>
         </button>
+        <button type="button" class="subtab" data-kmf-tab="schedule" title="自动 TEK">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8zm1-9h4v2h-5V7h2z"/></svg>
+          <span>自动 TEK</span>
+        </button>
         <button type="button" class="subtab" data-kmf-tab="config" title="KMF 配置">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>
           <span>KMF 配置</span>
@@ -228,12 +232,12 @@
         <div class="table-wrap">
           <table class="table">
             <thead>
-              <tr><th>电台 ID (RID)</th><th>别名</th><th>备注</th><th>注册状态</th><th>所属基站 Peer</th><th>已关联通话组</th><th>ACL</th><th class="right">操作</th></tr>
+              <tr><th>电台 ID (RID)</th><th>别名</th><th>备注</th><th>IP 地址</th><th>注册状态</th><th>所属基站 Peer</th><th>已关联通话组</th><th>ACL</th><th class="right">操作</th></tr>
             </thead>
             <tbody id="units-tbody"></tbody>
           </table>
         </div>
-        <div class="table-note">设备按所属基站 Peer 分组显示，可点击基站行展开/收起；备注保存在管理台本地（/var/lib/dvm-web/remarks.json）。“已注册”包含本机 FNE 直接注册的电台以及级联 FNE（如 100100）通过关联复制上报的电台。</div>
+        <div class="table-note">设备按所属基站 Peer 分组显示，可点击基站行展开/收起；备注保存在管理台本地（/var/lib/dvm-web/remarks.json）。页面只显示当前已注册且在线的电台（FNE 注册表或级联 FNE 上报关联且所属基站在线）；未注册、仅 ACL 关联、强制离线、已关机/已注销或所属基站离线的设备不显示。“强制下线”通过 FNE REST 清除该电台的注册记录、通话组亲和关系和路由，并释放 SNDCP 绑定与 IP，使设备立即从已注册列表移除；不发送 Inhibit（遥毙），电台需重新开机注册或触发重新登记后才能重新上线。“IP 地址”只有活跃 SNDCP 会话绑定才显示“已授权 / SNDCP”；RID ACL 静态 IP 仅作为配置参考显示“RID 静态 · 未授权”，电台关机/下线绑定消失后不再显示已授权；“连通性测试”由管理服务端对 FNE 返回的该电台 IP 执行 ICMP ping（服务端校验 IP，不使用浏览器提供的地址），结果仅作参考。电台空闲时不在数据信道，首次测试需先寻呼电台并建立 SNDCP 数据信道，通常约 8–13 秒（显示“含电台唤醒/建链”），属正常现象；成功后约 12 秒内再次测试会明显更快。</div>
       </div>
       <div class="card">
         <div class="card-head"><h2>当前 Grants（呼叫授权）</h2></div>
@@ -256,6 +260,8 @@
         <div class="toolbar-right">
           <button class="btn" id="peer-sync-btn">立即下发到基站</button>
           <button class="btn" id="peer-reload-btn">重新加载白名单</button>
+          <button class="btn" id="peer-group-add-btn">＋ 新建分组</button>
+          <button class="btn" id="peer-group-auto-btn">按标识自动建组</button>
           <button class="btn btn-primary" id="peer-add-btn">＋ 新增 Peer</button>
         </div>
       </div>
@@ -267,12 +273,12 @@
         <div class="table-wrap">
           <table class="table">
             <thead>
-              <tr><th>Peer ID</th><th>基站别名 / 标识</th><th>地址</th><th>状态</th><th>心跳</th><th>最近 Ping</th><th>信道</th><th>权限</th><th class="right">操作</th></tr>
+              <tr><th>Peer ID</th><th>基站别名 / 标识</th><th>类型</th><th>地址</th><th>状态</th><th>最近上线</th><th>心跳</th><th>最近 Ping</th><th>信道</th><th>权限</th><th class="right">操作</th></tr>
             </thead>
             <tbody id="peers-tbody"></tbody>
           </table>
         </div>
-        <div class="table-note">白名单（peer_list.dat）中登记的主机才会被核心网允许接入；在线状态来自 FNE 当前连接与心跳统计。同一控制信道下的 CC 与语音信道主机（VC）自动归入同一个基站分组，点击左侧箭头可展开查看下挂信道主机、白名单权限与电台设备；级联 FNE（如 100100）仍作为独立基站显示。点击“立即下发到基站”会让 FNE 立即向所有已连接的基站主机推送 ACL / TGID / 别名 / Peer 列表。</div>
+        <div class="table-note">白名单（peer_list.dat）中登记的主机才会被核心网允许接入；在线状态来自 FNE 当前连接与心跳统计。同一控制信道下的 CC 与语音信道主机（VC）自动归入同一个基站分组，也可在编辑 Peer 时手动选择“归属控制信道 CC”或填写“设备分组”；新增/编辑 VC 后，即使 CC/VC 当前离线，只要归属关系已设置，也会显示在对应 CC 的下拉栏中。点击左侧箭头可展开查看下挂信道主机、白名单权限与电台设备；级联 FNE（如 100100）仍作为独立基站显示。设备分组 / 文件夹保存在 /var/lib/dvm-web/peer-groups.json 与 peer-meta.json，分组置顶显示，可折叠/展开、重命名、删除；支持“按标识自动建组”（例如把 identity 为 EXAMPLE 的基站与控制台收进同一文件夹）或在编辑 Peer 时选择分组。</div>
       </div>
     </section>
 
@@ -399,13 +405,59 @@
           <button class="btn btn-sm btn-primary" id="kmf-rekey-btn">远程下发密钥（OTAR）</button>
         </div>
         <div id="kmf-rid-info" class="kmf-info"></div>
+        <div class="toolbar kmf-rid-ops">
+          <button type="button" class="btn btn-sm" id="kmf-inventory-btn" disabled>查询密钥清单</button>
+          <button type="button" class="btn btn-sm" id="kmf-modify-toggle" disabled>修改密钥</button>
+          <button type="button" class="btn btn-sm btn-danger-strong" id="kmf-zeroize-btn" disabled title="清除该电台全部密钥（Zeroize），不可恢复">清除全部密钥（Zeroize）</button>
+          <span class="hint">KMM 指令通过 FNE 下发到所选 RID；清除全部密钥不可恢复。</span>
+        </div>
+        <div id="kmf-inventory-result" class="kmf-op-panel hidden"></div>
+        <div id="kmf-modify-panel" class="kmf-op-panel hidden">
+          <div class="kmf-op-head">
+            <strong>修改密钥（KMM Modify Key）</strong>
+            <span class="hint" id="kmf-modify-rid">目标 RID：—</span>
+          </div>
+          <form id="kmf-modify-form" class="kmf-modify-form" autocomplete="off">
+            <div class="kmf-modify-grid">
+              <label class="field"><span>操作类型</span>
+                <select id="kmf-modify-action" class="input select">
+                  <option value="modify">修改 / 写入密钥（modify）</option>
+                  <option value="erase">擦除单个密钥槽（erase）</option>
+                </select>
+              </label>
+              <label class="field"><span>Keyset ID（1 - 15）</span>
+                <input type="number" id="kmf-modify-keyset" min="1" max="15" step="1" value="1" required>
+              </label>
+              <label class="field"><span>SLN（0 - 65535）</span>
+                <input type="number" id="kmf-modify-sln" min="0" max="65535" step="1" value="1" required>
+              </label>
+              <label class="field"><span>KID（0 - 65535）</span>
+                <input type="number" id="kmf-modify-kid" min="0" max="65535" step="1" value="1" required>
+              </label>
+            </div>
+            <div class="field" id="kmf-modify-key-row"><span>密钥（64 个十六进制字符 / AES-256）</span>
+              <div class="key-input-row">
+                <input type="password" id="kmf-modify-key" class="input mono" maxlength="128" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="粘贴或输入 64 位十六进制密钥">
+              </div>
+            </div>
+            <div class="hint" id="kmf-modify-key-hint">密钥仅随本次请求发送给 FNE，不在页面、日志或响应中回显；提交后输入框立即清空。</div>
+            <div id="kmf-modify-error" class="form-error"></div>
+            <div class="toolbar">
+              <button type="submit" class="btn btn-sm btn-primary" id="kmf-modify-submit">修改该密钥</button>
+              <button type="button" class="btn btn-sm" id="kmf-modify-cancel">收起</button>
+            </div>
+          </form>
+        </div>
+        <div id="kmf-modify-result" class="kmf-op-panel hidden"></div>
+        <div id="kmf-zeroize-result" class="kmf-op-panel hidden"></div>
+        <div id="kmf-preflight" class="kmf-preflight"></div>
         <div class="kmf-kid-head">允许下发的 TEK（allowedKIds）</div>
         <div id="kmf-rid-kids" class="kmf-kid-grid"></div>
         <div class="toolbar">
           <button class="btn btn-sm" id="kmf-rid-save-kids">保存允许的 KID</button>
           <button class="btn btn-sm" id="kmf-rid-single-kid">仅使用选中的 KID</button>
         </div>
-        <div class="table-note">“允许的 KID”决定下一次 OTAR 下发哪些 TEK；只勾选一个 KID 并点击“仅使用选中的 KID”，即可把该密钥设为该电台当前使用的密钥。远程下发会先寻呼空闲电台建立数据通道，再发起 Warm Start / Rekey。</div>
+        <div class="table-note">“允许的 KID”决定下一次 OTAR 下发哪些 TEK；只勾选一个 KID 并点击“仅使用选中的 KID”，即可把该密钥设为该电台当前使用的密钥。远程下发会先寻呼空闲电台建立数据通道，再发起 Warm Start / Rekey。“查询密钥清单 / 修改密钥 / 清除全部密钥（Zeroize）”通过 FNE KMM 指令对所选电台执行：密钥清单结果只显示 Keyset ID / SLN / 算法 / KID，不显示密钥材料；修改密钥的输入值只随本次请求发送并在提交后立即从页面清空；清除全部密钥会擦除电台内全部密钥且不可恢复，必须二次确认。连通性测试由服务端对 FNE 返回的电台 IP 执行 ICMP ping。</div>
       </div>
       </div>
       <div class="subpage hidden" data-kmf-tab="keyset">
@@ -430,7 +482,48 @@
           </select></label>
           <button class="btn btn-sm btn-primary" id="kmf-keyset-save">设置当前 Keyset</button>
         </div>
-        <div class="table-note">FNE 下一次 OTAR 会把密钥写入另一个 Keyset，Changeover 完成后电台切换到该 Keyset。</div>
+        <div class="table-note">FNE 下一次 OTAR 会把密钥写入另一个 Keyset，Changeover 完成后电台切换到该 Keyset。若 Changeover 失败但已手动在电台切换 Keyset，请把这里的“当前 Keyset”改为电台实际使用的 Keyset，否则下一次 Rekey 会继续写同一侧。</div>
+      </div>
+      </div>
+      <div class="subpage hidden" data-kmf-tab="schedule">
+      <div class="card">
+        <div class="card-head">
+          <h2>自动重新生成并下发 TEK</h2>
+          <div class="toolbar-right">
+            <span id="sched-status" class="sched-status"></span>
+            <button class="btn btn-sm btn-primary" id="sched-run-now">立即执行一次</button>
+            <button class="btn btn-sm" id="sched-save-btn">保存定时任务</button>
+          </div>
+        </div>
+        <div id="kmf-schedule-panel" class="kmf-schedule-form">
+          <div class="form-row">
+            <label class="check"><input type="checkbox" id="sched-enabled"><span>启用定时任务</span></label>
+            <label class="check"><input type="checkbox" id="sched-only-online" checked><span>仅对当前在线电台执行</span></label>
+            <label class="check"><input type="checkbox" id="sched-ensure-kid" checked><span>自动把 KID 加入 RID allowedKIds</span></label>
+          </div>
+          <div class="form-row">
+            <label class="field"><span>执行间隔（分钟，5 - 43200）</span><input type="number" id="sched-interval" min="5" max="43200" value="1440"></label>
+            <label class="field field-wide"><span>目标 RID（逗号或空格分隔）</span><input type="text" id="sched-rids" placeholder="例如：1000001, 1000002"></label>
+          </div>
+          <div class="form-row">
+            <label class="field"><span>新增 TEK 的 Keyset ID（1 - 255）</span><input type="number" id="sched-keyset" min="1" max="255" value="1"></label>
+            <label class="field"><span>SLN（1 - 61439）</span><input type="number" id="sched-sln" min="1" max="61439" value="1"></label>
+            <label class="field"><span>KID（1 - 65535）</span><input type="number" id="sched-kid" min="1" max="65535" value="50"></label>
+            <label class="field"><span>名称前缀</span><input type="text" id="sched-prefix" maxlength="48" value="AUTO TEK"></label>
+          </div>
+          <div class="hint">每次执行会生成一个新的 AES-256 TEK（同 KID 时更新原密钥槽），重新加密并热加载 key_container.ekc，然后通过 FNE 的 OTAR Rekey 流程下发；若开启 kmf.changeoverAfterRekey 还会等待 Changeover 完成。不会输出或记录密钥明文。</div>
+          <div id="sched-error" class="form-error"></div>
+        </div>
+        <div class="table-note">保存后由 dvm-kmf-web 后台线程按下次执行时间触发；即使页面未打开也会执行。请先在“远程下发”页确认所选 RID 的前置条件全部满足。</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>定时任务执行记录</h2><span class="hint" id="kmf-schedule-updated"></span></div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>开始时间</th><th>触发</th><th>状态</th><th>新 TEK</th><th>RID 结果</th><th>结束时间</th><th>说明</th></tr></thead>
+            <tbody id="kmf-schedule-history"></tbody>
+          </table>
+        </div>
       </div>
       </div>
       <div class="subpage hidden" data-kmf-tab="records">
@@ -447,12 +540,22 @@
             <tbody id="kmf-ops-tbody"></tbody>
           </table>
         </div>
-        <div class="table-note">来自 FNE /rid/operation/last/64，并由 Web 端落盘保存（/var/lib/dvm-web/kmf-operations.json，最多 200 条）。FNE 内存通常只保留约 5 分钟的操作记录且重启会清空，Web 端历史不受影响。</div>
+        <div class="table-note">来自 FNE /rid/operation/last/64，并由 Web 端落盘保存（/var/lib/dvm-web/kmf-operations.json，最多 200 条）。FNE 内存通常只保留约 5 分钟的操作记录且重启会清空，Web 端历史不受影响。KMM 类操作在 FNE 中未填写 Peer / 请求值 / 结果值（固定为 0），页面以“—”显示。</div>
       </div>
       <div class="card">
         <div class="card-head">
           <h2>OTAR / KMM 日志摘要</h2>
-          <a href="#/logs" class="link">实时日志 →</a>
+          <div class="toolbar-right">
+            <label class="field inline kmf-log-filter"><span>时间范围</span>
+              <select id="kmf-log-minutes" class="input select">
+                <option value="0">最近 60 行</option>
+                <option value="15">最近 15 分钟</option>
+                <option value="30">最近 30 分钟</option>
+                <option value="60">最近 1 小时</option>
+              </select>
+            </label>
+            <a href="#/logs" class="link">实时日志 →</a>
+          </div>
         </div>
         <div class="log-mini kmf-log" id="kmf-log"></div>
       </div>
@@ -563,11 +666,29 @@
       <div class="form-row">
         <label class="field"><span>Peer ID *（1 - 999999999）</span><input type="number" id="p-peerid" min="1" max="999999999" required placeholder="例如：100200"></label>
         <label class="field"><span>基站别名 / 标识</span><input type="text" id="p-alias" maxlength="64" placeholder="例如：P25-CC-EXAMPLE"></label>
+        <label class="field"><span>设备类型（本地记录，不写入白名单）</span>
+          <select id="p-peer-type">
+            <option value="cc">控制信道 CC</option>
+            <option value="vc">语音信道 VC</option>
+            <option value="console">独立控制台</option>
+            <option value="other">其他设备</option>
+          </select>
+        </label>
+        <label class="field"><span>设备分组 / 文件夹（本地记录，可直接输入新名称）</span>
+          <input type="text" id="p-peer-group" maxlength="64" list="p-peer-group-list" placeholder="留空 = 未分组；也可输入新分组名">
+          <datalist id="p-peer-group-list"></datalist>
+        </label>
+        <label class="field"><span>归属控制信道 CC（VC 挂到哪个 CC 下拉栏，本地记录）</span>
+          <select id="p-parent-peer"><option value="0">不归属（独立显示）</option></select>
+        </label>
       </div>
       <div class="form-row">
-        <label class="field field-full"><span>接入密码（留空 = 使用核心网 master 密码）</span>
-          <input type="text" id="p-password" maxlength="64" autocomplete="off" placeholder="留空表示该 Peer 使用核心网 master.password">
+        <label class="field field-full"><span>接入密码（编辑留空 = 保持现有密码；新增留空 = 使用 master 密码）</span>
+          <input type="text" id="p-password" maxlength="64" autocomplete="off" placeholder="新增留空表示使用核心网 master.password">
         </label>
+      </div>
+      <div class="form-row check-row hidden" id="p-clear-row">
+        <label class="check"><input type="checkbox" id="p-clear-password"><span>清除独立接入密码（改用核心网 master 密码）</span></label>
       </div>
       <div class="form-row check-row">
         <label class="check"><input type="checkbox" id="p-u2u" checked><span>允许 Unit-to-Unit 个呼</span></label>
@@ -644,6 +765,7 @@
       <button class="icon-btn" id="key-modal-close" aria-label="关闭">✕</button>
     </div>
     <form id="key-form" class="modal-body" autocomplete="off">
+      <div class="kmf-key-template" id="k-template-info"></div>
       <div class="form-row">
         <label class="field"><span>类型</span><select id="k-type" class="input select" disabled>
           <option value="tek">TEK（语音密钥）</option>
@@ -653,15 +775,15 @@
         <label class="field"><span>名称 *</span><input type="text" id="k-name" maxlength="64" required placeholder="例如：OTAR TEK KID 0003"></label>
       </div>
       <div class="form-row">
-        <label class="field"><span>Keyset ID *（1 - 15）</span><input type="number" id="k-keyset" min="1" max="15" value="1" required></label>
-        <label class="field"><span>SLN *（0 - 4095）</span><input type="number" id="k-sln" min="0" max="4095" value="1" required></label>
-        <label class="field"><span>算法 ID</span><input type="number" id="k-alg" min="0" max="255" value="132" required></label>
-        <label class="field"><span>Key ID *（0 - 65535）</span><input type="number" id="k-kid" min="0" max="65535" value="1" required></label>
+        <label class="field"><span>Keyset ID *（1 - 255）</span><input type="number" id="k-keyset" min="1" max="255" value="1" required></label>
+        <label class="field"><span>SLN *（TEK 1-61439 / KEK 61440-65535）</span><input type="number" id="k-sln" min="1" max="61439" value="1" required></label>
+        <label class="field"><span>算法 ID（TEK/UKEK=132，LLA=133）</span><input type="number" id="k-alg" min="0" max="255" value="132" required></label>
+        <label class="field"><span>Key ID *（1 - 65535）</span><input type="number" id="k-kid" min="1" max="65535" value="1" required></label>
       </div>
       <div class="form-row" id="k-rsi-row">
         <label class="field"><span>RSI *（1 - 16777215）</span><input type="number" id="k-rsi" min="1" max="16777215" placeholder="电台 RSI，例如 1000001"></label>
       </div>
-      <label class="field"><span>密钥值（十六进制，AES-256 为 64 个字符）</span>
+      <label class="field"><span id="k-key-label">密钥值（十六进制，AES-256 为 64 个字符）</span>
         <div class="key-input-row">
           <input type="password" id="k-key" class="input mono" spellcheck="false" autocomplete="new-password" placeholder="编辑时留空表示保持现有密钥">
           <button type="button" class="btn btn-sm" id="k-key-random">随机生成</button>
@@ -702,6 +824,28 @@
         <button type="submit" class="btn btn-primary" id="pwd-save-btn">修改密码</button>
       </div>
     </form>
+  </div>
+</div>
+
+<!-- 清除电台全部密钥（Zeroize）二次确认弹窗 -->
+<div id="kmf-zeroize-modal" class="modal hidden">
+  <div class="modal-card modal-sm modal-danger">
+    <div class="modal-head">
+      <h3>清除电台全部密钥（Zeroize）</h3>
+      <button type="button" class="icon-btn" id="kmf-zeroize-close" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="kmf-zeroize-warn">
+        <strong>危险操作，不可恢复！</strong><br>
+        该操作会通过 KMM Zeroize 指令<strong>擦除电台内保存的全部密钥</strong>（所有 keyset / 密钥槽），电台将无法进行加密通话，且无法通过管理台撤销或恢复。
+      </div>
+      <div id="kmf-zeroize-text" class="confirm-text"></div>
+      <label class="kmf-zeroize-ack"><input type="checkbox" id="kmf-zeroize-ack"><span>我已知晓：将永久清除该电台内全部密钥，且无法恢复。</span></label>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="kmf-zeroize-cancel">取消</button>
+        <button type="button" class="btn btn-danger-strong" id="kmf-zeroize-confirm" disabled>确认清除全部密钥</button>
+      </div>
+    </div>
   </div>
 </div>
 

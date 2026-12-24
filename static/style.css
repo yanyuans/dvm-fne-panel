@@ -273,6 +273,10 @@ textarea.input { resize: vertical; font-family: var(--mono); font-size: 12.5px; 
 .group-toggle:hover { background: var(--surface-3); }
 .group-toggle .chev { font-size: 12px; line-height: 1; }
 .group-title { font-weight: 600; font-size: 13.5px; margin-right: 8px; }
+.folder-row td { background: rgba(51, 140, 237, 0.10); padding-top: 9px; padding-bottom: 9px; border-top: 1px solid rgba(51, 140, 237, 0.35); }
+.folder-row-plain td { background: rgba(255, 255, 255, 0.035); border-top: 1px solid var(--border); }
+.folder-title { font-weight: 700; font-size: 14px; margin-right: 8px; }
+.folder-actions { float: right; display: inline-flex; gap: 6px; align-items: center; }
 .table tr.group-child { background: rgba(255, 255, 255, 0.012); }
 .table tr.group-child > td:first-child { padding-left: 30px; }
 .peer-subrow > td { background: var(--surface-2); padding: 12px 16px 14px 28px; }
@@ -332,6 +336,21 @@ textarea.input { resize: vertical; font-family: var(--mono); font-size: 12.5px; 
 .kmf-tips { padding: 12px 16px 14px; font-size: 12.5px; color: var(--text-secondary); line-height: 1.65; }
 .kmf-tips ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
 .kmf-tips strong { color: var(--text-primary); font-weight: 600; }
+.kmf-preflight { margin: 0 16px 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+.kmf-preflight-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.kmf-preflight-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px 14px; margin-bottom: 10px; }
+.kmf-preflight-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: 8px; background: var(--surface-1); border: 1px solid var(--grid); }
+.kmf-preflight-item.bad { border-color: rgba(220, 60, 61, 0.35); }
+.kmf-preflight-item .hint { margin-top: 3px; font-size: 12px; }
+.kmf-preflight > .hint { line-height: 1.55; }
+.kmf-key-template { padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(51, 140, 237, 0.35); background: var(--accent-soft); font-size: 12.5px; line-height: 1.65; color: var(--text-secondary); }
+.kmf-key-template strong { color: var(--text-primary); }
+.kmf-key-template code { font-family: var(--mono); color: #8fc0f8; }
+.kmf-log-filter { flex: 0 1 230px; }
+.sched-status { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.kmf-schedule-form { padding: 14px 16px 4px; display: flex; flex-direction: column; gap: 14px; }
+.kmf-schedule-form .field-wide { flex: 2 1 320px; }
+.kmf-schedule-form .hint { line-height: 1.6; }
 .kmf-log { height: 260px; justify-content: flex-start; overflow: auto; }
 /* 提高优先级，覆盖后面 .log-mini .ln 的单行省略号（否则 KMM 长日志被截断） */
 .log-mini.kmf-log .ln { white-space: pre-wrap; word-break: break-word; overflow: visible; text-overflow: clip; }
@@ -637,4 +656,65 @@ body:not(.kmf-only):has(#page-kmf:not(.hidden)) #kmf-nav { display: flex; }
   .toasts { left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); max-width: none; }
   .login-overlay { padding: 14px; }
   .login-card { padding: 24px 20px 22px; }
+}
+
+/* ---------- 电台 IP / 连通性测试 / KMM 操作（夜间新增） ---------- */
+.table .ip-cell { white-space: nowrap; }
+.ip-main { font-family: var(--mono); font-size: 12.5px; font-weight: 600; }
+.ip-main.none { color: var(--text-secondary); font-weight: 400; }
+.ip-sub { margin-top: 4px; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.ip-sub .badge { font-size: 11px; padding: 0 6px; }
+.unit-actions-wrap { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.unit-ping-result { font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+.unit-ping-result:empty { display: none; }
+.unit-ping-result.good { color: #7fdc8c; }
+.unit-ping-result.bad { color: #f59192; }
+.unit-ping-result.warn { color: #fdd172; }
+.unit-ping-result.busy { color: #8fc0f8; }
+.ping-result { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; font-variant-numeric: tabular-nums; }
+.ping-result.good { color: #7fdc8c; }
+.ping-result.bad { color: #f59192; }
+.ping-result.warn { color: #fdd172; }
+.ping-result.busy { color: #8fc0f8; }
+.ping-result .ping-detail { color: var(--text-secondary); font-weight: 400; white-space: normal; }
+.btn-danger-strong { background: rgba(220, 60, 61, 0.38); border-color: var(--critical); color: #fff; font-weight: 600; }
+.btn-danger-strong:hover { background: rgba(220, 60, 61, 0.55); }
+.btn-danger-strong:disabled { opacity: 0.45; }
+
+/* KMF 远程下发页：KMM 操作区 */
+.kmf-rid-ops { padding: 12px 16px 12px; border-top: 1px solid var(--border); }
+.kmf-ip-item .ip-sub { margin-top: 4px; font-weight: 400; }
+.kmf-ip-item .v.none { color: var(--text-secondary); font-weight: 500; }
+.kmf-ip-ping { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.kmf-ip-ping .ping-result { font-size: 12px; }
+.kmf-rid-ops .hint { flex: 1 1 260px; min-width: 180px; line-height: 1.45; }
+.kmf-op-panel { margin: 0 16px 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+.kmf-op-panel.hidden { display: none !important; }
+.kmf-op-panel.danger { border-color: rgba(220, 60, 61, 0.45); }
+.kmf-op-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.kmf-op-head .hint { margin-left: auto; }
+.kmf-op-panel .table-wrap { margin-top: 8px; border: 1px solid var(--border); border-radius: 8px; overflow: auto; }
+.kmf-op-panel .table { font-size: 12.5px; }
+.kmf-op-panel .table th { padding: 6px 10px; font-size: 11.5px; border-top: none; }
+.kmf-op-panel .table td { padding: 7px 10px; font-size: 12.5px; }
+.kmf-op-panel .hint { line-height: 1.55; }
+.kmf-op-result-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0 0; }
+.kmf-op-result-text { color: var(--text-secondary); font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.kmf-modify-form { display: flex; flex-direction: column; gap: 12px; margin-top: 4px; }
+.kmf-modify-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px 12px; }
+.kmf-modify-form .field > input, .kmf-modify-form .field > select { font-family: var(--mono); }
+.kmf-modify-form .key-input-row > input { width: 100%; }
+.kmf-modify-form .toolbar { padding-top: 2px; }
+.kmf-zeroize-warn { padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(220, 60, 61, 0.55); background: rgba(220, 60, 61, 0.12); color: #f59192; font-size: 13px; line-height: 1.6; }
+.kmf-zeroize-warn strong { color: #ffb3b4; }
+.kmf-zeroize-ack { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; cursor: pointer; user-select: none; line-height: 1.5; }
+.kmf-zeroize-ack input { width: 15px; height: 15px; margin-top: 2px; accent-color: var(--critical); cursor: pointer; flex: none; }
+.modal-card.modal-danger { border-color: rgba(220, 60, 61, 0.6); }
+.modal-card.modal-danger .modal-head { border-bottom-color: rgba(220, 60, 61, 0.35); }
+.modal-card.modal-danger .modal-head h3 { color: #f59192; }
+
+@media (max-width: 760px) {
+  .kmf-op-panel { margin: 0 12px 12px; padding: 10px 12px; }
+  .kmf-rid-ops { padding: 10px 12px 12px; }
+  .kmf-modify-grid { grid-template-columns: 1fr; }
 }
